@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ibu-boost"
-version = "0.1.0"
+version = "0.1.1"
 description = "GBDT with absolute-threshold screening split selection, accelerated by fused Triton kernels."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,14 +50,15 @@ triton = [
 dev = [
     "pytest>=8.0",
     "scikit-learn>=1.3",
+    "pandas>=2.0",
     "lightgbm>=4.0",
     "xgboost>=2.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/ibusan100/ibu_boost"
-Repository = "https://github.com/ibusan100/ibu_boost"
-"Bug Tracker" = "https://github.com/ibusan100/ibu_boost/issues"
+Homepage = "https://github.com/ibu-3/ibu_boost"
+Repository = "https://github.com/ibu-3/ibu_boost"
+"Bug Tracker" = "https://github.com/ibu-3/ibu_boost/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

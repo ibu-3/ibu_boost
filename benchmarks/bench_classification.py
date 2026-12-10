@@ -48,7 +48,7 @@ def load_titanic():
     Features: Pclass, Sex, Age, SibSp, Parch, Fare  (6 after encoding).
     Missing Age/Fare filled with median; Sex ordinal-encoded.
     """
-    data = fetch_openml("titanic", version=1, as_frame=True, parser="auto")
+    data = fetch_openml("titanic", version=1, as_frame=True, parser="liac-arff")
     df = data.frame.copy()
 
     feat_cols = ["pclass", "sex", "age", "sibsp", "parch", "fare"]

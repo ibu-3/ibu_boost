@@ -400,9 +400,13 @@ class ObliviousTree:
 
         leaf_idx = np.zeros(len(X), dtype=np.int32)
         for split in self._level_splits:
-            goes_right = X[:, split.feat] > split.threshold  # NaN → False (left)
+            col = X[:, split.feat]
+            # Must mirror Binner.transform (searchsorted side="right"):
+            # x == threshold lands in the bin *above* best_bin → right child.
+            missing = ~np.isfinite(col)                       # Binner treats NaN/±Inf as missing
+            goes_right = (col >= split.threshold) & ~missing
             if split.default_dir == 1:                        # missing → right
-                goes_right = goes_right | np.isnan(X[:, split.feat])
+                goes_right = goes_right | missing
             leaf_idx = leaf_idx * 2 + goes_right.astype(np.int32)
 
         return self._leaf_values[leaf_idx]

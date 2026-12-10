@@ -7,9 +7,9 @@ NumPy reference implementation plus Triton GPU kernels, with end-to-end
 numerical consistency tests.
 
 **This is a research prototype**, not a drop-in replacement for LightGBM or
-XGBoost. On the datasets tested so far it lags LightGBM by ~3.6% RMSE on
-regression and ~10pp AUC on binary classification (see [Benchmarks](#benchmarks)
-below). What it offers is a different way of asking the split-selection
+XGBoost. On the datasets tested so far it is within ~0.4pp AUC of LightGBM
+on binary classification (on par with XGBoost) and ~4% RMSE behind on
+regression (see [Benchmarks](#benchmarks) below). What it offers is a different way of asking the split-selection
 question: instead of picking the relatively best candidate, each candidate
 is scored by an absolute relevance value, and a node where all candidates
 fall below threshold becomes a leaf — no `min_gain_to_split` heuristic.
@@ -98,11 +98,11 @@ Non-oblivious tree, NumPy backend:
 
 | Model | RMSE | Train time |
 |-------|------|------------|
-| **ScreeningBooster** | 0.4881 ± 0.0048 | 14.7 s |
+| **ScreeningBooster** | 0.4894 ± 0.0064 | 9.4 s |
 | LightGBM 4.x | 0.4711 ± 0.0042 | 0.8 s |
 | XGBoost 2.x | 0.4713 ± 0.0047 | 0.2 s |
 
-SBT is within **~3.6% RMSE** of LightGBM. The training-time gap (~20×
+SBT is within **~3.9% RMSE** of LightGBM. The training-time gap (~20×
 slower) is mostly because SBT is pure NumPy/Python while LightGBM and
 XGBoost are C++; see GPU section below.
 
@@ -110,19 +110,27 @@ XGBoost are C++; see GPU section below.
 
 | Model | AUC-ROC | Accuracy | accept_rate |
 |-------|---------|----------|-------------|
-| **SBT oblivious** | 0.8261 ± 0.0089 | 0.804 | 5.9% |
-| **SBT non-oblivious** | 0.7784 ± 0.0039 | 0.762 | 5.0% |
-| LightGBM | 0.9282 ± 0.0006 | 0.873 | — |
-| XGBoost | 0.9250 ± 0.0006 | 0.871 | — |
+| **SBT non-oblivious** | 0.9244 ± 0.0012 | 0.870 | 4.8% |
+| **SBT oblivious** | 0.9177 ± 0.0012 | 0.863 | 5.4% |
+| LightGBM | 0.9281 ± 0.0007 | 0.874 | — |
+| XGBoost | 0.9251 ± 0.0009 | 0.872 | — |
 
-**SBT is ~10 percentage points AUC behind LightGBM on classification.**
-This is an unresolved gap and the largest open problem in the project.
-The shared `(s_w, s_r)` defaults were calibrated on regression; one
-likely contributor is that classification needs different defaults (see
-the h-normalisation write-up below for a related fix that partially
-closed an earlier, larger gap).
+### Binary classification — Titanic (N=1,309, F=6)
+
+| Model | AUC-ROC | Accuracy |
+|-------|---------|----------|
+| **SBT non-oblivious** | 0.8807 ± 0.0086 | 0.822 |
+| **SBT oblivious** | 0.8718 ± 0.0179 | 0.818 |
+| LightGBM | 0.8689 ± 0.0183 | 0.824 |
+| XGBoost | 0.8704 ± 0.0183 | 0.810 |
+
+Classification results before v0.1.1 (AUC 0.78 / 0.83 on Adult, a ~10pp
+gap) were caused by two implementation bugs, not by screening itself —
+see [The 10pp gap was two bugs](#the-10pp-gap-was-two-bugs-v011).
 
 ### GPU speedup — California Housing, oblivious mode
+
+*Measured before the v0.1.1 binning fix; to be re-run.*
 
 | Backend | RMSE | Train time | Speedup |
 |---------|------|------------|---------|
@@ -175,8 +183,34 @@ Result on Adult, non-oblivious tree:
 Oblivious tree AUC didn't move, suggesting per-level histogram
 aggregation already partially absorbed the issue.
 
-The remaining ~10pp gap to LightGBM after this fix is the main open
-problem (see below).
+The remaining ~10pp gap to LightGBM after this fix turned out to be two
+bugs — see the next section.
+
+## The 10pp gap was two bugs (v0.1.1)
+
+1. **Train/predict routing mismatch.** Training routes samples by bin
+   index, and the binner uses `searchsorted(side="right")`, so a value
+   exactly equal to a bin edge belongs to the *upper* bin (right child).
+   `predict()` used `x <= threshold → left`, sending those samples left.
+   On discrete / ordinal-encoded features quantile edges coincide with
+   data values, so on Adult **62.6% of training rows** reached a different
+   leaf at predict time than during fit.
+2. **Binner merged the top two values of low-cardinality features.**
+   Edges were `unique(percentiles)` including min and max, giving `k−1`
+   bins for `k` distinct values. Binary features (`sex` on both Titanic
+   and Adult) had a single bin and could never be split on. Low-cardinality
+   features now get one bin per value, LightGBM-style.
+
+Effect on Adult AUC (3-seed mean):
+
+| | v0.1.0 | + routing fix | + binning fix |
+|---|---|---|---|
+| SBT non-oblivious | 0.7784 | 0.9190 | **0.9244** |
+| SBT oblivious | 0.8261 | 0.9135 | **0.9177** |
+
+Regression on California Housing (continuous features) was essentially
+unaffected. Both bugs are covered by `tests/test_routing_consistency.py`
+and `tests/test_binning.py`.
 
 ## Key features
 
@@ -225,14 +259,14 @@ ScreeningBooster(
 
 These are unresolved and are the natural next directions.
 
-1. **The ~10pp AUC gap on Adult.** After fixing h normalisation (M4)
-   the gap is much smaller and seed-to-seed variance dropped 6×, but
-   the gap to LightGBM is still wide. Whether it closes with
-   classification-specific `(s_w, s_r)` defaults (the current defaults
-   were calibrated on regression), with a different normalisation
-   choice for cross-entropy, or whether it reflects a more fundamental
-   limitation of absolute-threshold split selection in this regime,
-   is not known.
+1. **Does screening add anything over plain argmax-gain?** With the
+   v0.1.1 fixes SBT is within ~0.4pp AUC of LightGBM on Adult and ~4%
+   RMSE on California Housing. The boosting default `s_r=−6`
+   (`r≈1.0025`) is very permissive, so the screening threshold is close
+   to a no-op on most nodes. The open question is now whether tighter,
+   well-calibrated screening improves generalisation (e.g. on noisy or
+   small data) versus `min_gain_to_split` — previously masked by the
+   bugs above.
 
 2. **Behaviour on larger / harder tabular benchmarks.** All current
    experiments are on small-to-medium datasets — California Housing
@@ -262,6 +296,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | M5: Missing value handling (XGBoost-style default direction) | ✅ |
 | M6: Triton GPU kernels (histogram + screening fused) | ✅ |
 | M7: Batched multi-node GPU dispatch + full GPU pipeline (3.15× E2E) | ✅ |
+| v0.1.1: Fix predict routing + low-cardinality binning (Adult AUC 0.78 → 0.92) | ✅ |
 | Phase 2: Learnable `(s_w, s_r)` via differentiable surrogate | 🔜 |
 
 ## License

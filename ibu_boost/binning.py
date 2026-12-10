@@ -1,16 +1,18 @@
 """
 Quantile-based feature binner for Screening Boosted Trees.
 
-Splits each feature into at most `num_bins` equal-frequency bins using
-percentile cut points. Features with fewer unique values get fewer bins
-naturally; all are stored as int32 indices in [0, actual_bins-1].
+Features with at most `num_bins` distinct values get one bin per value (cut
+points at midpoints between consecutive values). Higher-cardinality features
+are split into at most `num_bins` equal-frequency bins using percentile cut
+points. Bins are stored as int32 indices in [0, actual_bins-1].
 
 NaN (missing) values are mapped to the sentinel MISSING_BIN = -1.
 Down-stream code uses MISSING_BIN to separate missing samples for
 XGBoost-style default-direction learning.
 
 Thresholds are stored per-feature for use in predict() routing:
-    X[:, f] <= bin_edges[f][best_bin + 1]  →  left child
+    X[:, f] <  bin_edges[f][best_bin + 1]  →  left child
+(strict: a value equal to the edge is binned into best_bin + 1, i.e. right)
 """
 
 from __future__ import annotations
@@ -44,13 +46,26 @@ class Binner:
         N, F = X.shape
         self.n_features_ = F
         self.bin_edges_ = []
-        quantiles = np.linspace(0.0, 100.0, self.num_bins + 1)
+        # Interior quantiles only: k cut points → k + 1 bins.
+        interior_q = np.linspace(0.0, 100.0, self.num_bins + 1)[1:-1]
         for f in range(F):
             col = X[:, f]
             valid = col[np.isfinite(col)]  # exclude NaN / Inf from quantile fit
             if len(valid) == 0:
                 valid = np.array([0.0])
-            edges = np.unique(np.percentile(valid, quantiles))
+            uniq = np.unique(valid)
+            lo, hi = uniq[0], uniq[-1]
+            if len(uniq) <= self.num_bins:
+                # Low cardinality: one bin per distinct value, cut at midpoints.
+                # (Taking unique percentiles as edges would merge the top two
+                # values into one bin and make binary features unsplittable.)
+                cuts = (uniq[:-1] + uniq[1:]) / 2.0
+            else:
+                cuts = np.unique(np.percentile(valid, interior_q))
+                cuts = cuts[cuts > lo]  # a cut at the minimum would leave bin 0 empty
+            # edges = [lo, *cuts, hi]; bin b covers [edges[b], edges[b+1]),
+            # matching searchsorted(cuts, x, side="right") in transform().
+            edges = np.concatenate([[lo], cuts, [hi]])
             self.bin_edges_.append(edges.astype(np.float64))
         return self
 
