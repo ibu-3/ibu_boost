@@ -37,12 +37,7 @@ def rmse(y_true, y_pred):
 
 
 def run_screening(X_tr, y_tr, X_te, y_te):
-    # s_r=-6.0: per-round gains after gradient normalisation are ~10x smaller
-    # than standalone-tree gains, so r must be close to 1.  Empirically
-    # s_r=-6.0 (r≈1.0025) gives the best screening / accuracy balance:
-    # the model still auto-stops when signal is exhausted (~30 rounds active)
-    # while achieving RMSE competitive with LightGBM / XGBoost.
-    params = ScreeningParams(s_w=-2.0, s_r=-6.0, lam=LAM)
+    params = None  # library default (chi2 screening, c=2)
     model = ScreeningBooster(
         n_estimators=N_EST,
         learning_rate=LR,

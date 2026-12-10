@@ -14,6 +14,8 @@ max_depth=6, min_samples_leaf=20, lambda=1, 255 bins.
   SBT  t=0        screening off (plain argmax-gain)
   SBT  default    s_w=-2, s_r=-6  (t ~ 3.4e-4)
   SBT  tuned      t chosen on val from T_GRID (9 values incl. 0)
+  SBT  chi2 tuned gain_mode="chi2": threshold c on the raw standardised gain
+                  (n-aware), chosen on val from C_GRID (9 values incl. 0)
   LGBM mg=0       min_gain_to_split = 0
   LGBM tuned      min_gain_to_split chosen on val from 9 values incl. 0,
                   scaled by N_train * var(y) (regression) or N_train (binary)
@@ -25,6 +27,8 @@ also reported).
 Run:
     python benchmarks/bench_screening_value.py            # full (~10 min, parallel)
     python benchmarks/bench_screening_value.py --quick    # 2 seeds, 3 datasets
+    python benchmarks/bench_screening_value.py --full-check
+        # apply the leave-one-out defaults to full California / Adult
 """
 
 from __future__ import annotations
@@ -50,18 +54,16 @@ N_EST, LR, DEPTH, MIN_LEAF, LAM = 200, 0.1, 6, 20, 1.0
 S_W = -2.0
 T_GRID = [0.0, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1]
 MG_REL = [0.0, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2]
+C_GRID = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
 DEFAULT_PARAMS = ScreeningParams(s_w=-2.0, s_r=-6.0, lam=LAM)
 
 
-def params_for_threshold(t: float) -> ScreeningParams:
-    """(s_w, s_r) with effective threshold t = tau * ln(r)."""
-    tau = np.exp(S_W) + 1e-6
-    t = max(t, 1e-12)  # t = 0 -> r = 1 + tiny: accept every positive gain
-    return ScreeningParams(s_w=S_W, s_r=float(np.log(np.expm1(t / tau))), lam=LAM)
+def params_for_threshold(t: float, gain_mode: str = "fraction") -> ScreeningParams:
+    return ScreeningParams.from_threshold(t, gain_mode=gain_mode, lam=LAM)
 
 
 def effective_threshold(p: ScreeningParams) -> float:
-    return float(p.tau() * np.log(p.r()))
+    return p.threshold()
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +158,16 @@ def run_one(name, X, y, task, seed):
     out["sbt_grid"] = [{"t": r["t"], "val_loss": r["val"]["loss"],
                         "test_loss": r["test"]["loss"], "leaves": r["leaves"]} for r in sbt]
 
+    # --- SBT chi2 mode: grid over c ---
+    chi = []
+    for c in C_GRID:
+        pred, leaves = fit_sbt(task, params_for_threshold(c, "chi2"), Xtr, ytr)
+        chi.append({"c": c, "val": _score(task, yva, pred(Xva)),
+                    "test": _score(task, yte, pred(Xte)), "leaves": leaves})
+    out["chi2_tuned"] = min(chi, key=lambda r: r["val"]["loss"])
+    out["chi2_grid"] = [{"c": r["c"], "val_loss": r["val"]["loss"],
+                         "test_loss": r["test"]["loss"], "leaves": r["leaves"]} for r in chi]
+
     # --- LightGBM: grid over min_gain_to_split ---
     base = len(ytr) * (float(np.var(ytr)) if task == "regression" else 1.0)
     lg = []
@@ -177,10 +189,11 @@ def run_one(name, X, y, task, seed):
 
 def summarise(rows):
     names = list(dict.fromkeys(r["dataset"] for r in rows))
-    methods = ["sbt_off", "sbt_default", "sbt_tuned", "lgbm_off", "lgbm_tuned"]
+    methods = ["sbt_off", "sbt_default", "sbt_tuned", "chi2_tuned", "lgbm_off", "lgbm_tuned"]
     lines = []
-    hdr = "| dataset | metric | SBT t=0 | SBT default | SBT tuned | LGBM mg=0 | LGBM tuned | Δ SBT (tuned−off) | Δ LGBM (tuned−off) |"
-    lines += [hdr, "|" + "---|" * 9]
+    hdr = ("| dataset | metric | SBT t=0 | SBT default | SBT frac tuned | SBT chi2 tuned | LGBM mg=0 "
+           "| LGBM tuned | Δ frac | Δ chi2 | Δ LGBM |")
+    lines += [hdr, "|" + "---|" * 11]
     summary = {}
     for n in names:
         rs = [r for r in rows if r["dataset"] == n]
@@ -188,17 +201,20 @@ def summarise(rows):
         m = {k: np.array([r[k]["test"]["loss"] for r in rs]) for k in methods}
         d_sbt = m["sbt_tuned"] - m["sbt_off"]
         d_lgb = m["lgbm_tuned"] - m["lgbm_off"]
+        d_chi = m["chi2_tuned"] - m["sbt_off"]
         summary[n] = {k: [float(v.mean()), float(v.std())] for k, v in m.items()}
         summary[n]["delta_sbt"] = [float(d_sbt.mean()), float(d_sbt.std())]
         summary[n]["delta_lgbm"] = [float(d_lgb.mean()), float(d_lgb.std())]
         summary[n]["chosen_t"] = [r["sbt_tuned"]["t"] for r in rs]
         summary[n]["chosen_mg_rel"] = [r["lgbm_tuned"]["mg_rel"] for r in rs]
+        summary[n]["chosen_c"] = [r["chi2_tuned"]["c"] for r in rs]
+        summary[n]["delta_chi2"] = [float(d_chi.mean()), float(d_chi.std())]
         summary[n]["leaves"] = {k: float(np.mean([r[k]["leaves"] for r in rs])) for k in methods}
         if rs[0]["task"] == "binary":
             summary[n]["auc"] = {k: float(np.mean([r[k]["test"]["auc"] for r in rs])) for k in methods}
         cells = [f"{m[k].mean():.4f}" for k in methods]
         lines.append(f"| {n} | {metric} | " + " | ".join(cells)
-                     + f" | {d_sbt.mean():+.4f} ± {d_sbt.std():.4f} | {d_lgb.mean():+.4f} ± {d_lgb.std():.4f} |")
+                     + f" | {d_sbt.mean():+.4f} | {d_chi.mean():+.4f} | {d_lgb.mean():+.4f} |")
     lines += ["", lodo_transfer(rows, names)]
     return "\n".join(lines), summary
 
@@ -217,10 +233,12 @@ def lodo_transfer(rows, names):
         return np.array([x["val_loss"] / g[0]["val_loss"] for x in g])
 
     lines = ["Leave-one-dataset-out default (test loss relative to off; <1 = better)",
-             "| held-out | SBT t | SBT rel | LGBM mg_rel | LGBM rel |", "|---|---|---|---|---|"]
+             "| held-out | frac t | frac rel | chi2 c | chi2 rel | LGBM mg_rel | LGBM rel |",
+             "|---|---|---|---|---|---|---|"]
     for D in names:
         cells = []
-        for grid_key, grid, label in (("sbt_grid", T_GRID, "t"), ("lgbm_grid", MG_REL, "mg_rel")):
+        for grid_key, grid, label in (("sbt_grid", T_GRID, "t"), ("chi2_grid", C_GRID, "c"),
+                                      ("lgbm_grid", MG_REL, "mg_rel")):
             others = [rel_val(grid_key, r) for r in rows if r["dataset"] != D]
             k = int(np.argmin(np.mean(others, axis=0)))
             rel_test = [r[grid_key][k]["test_loss"] / r[grid_key][0]["test_loss"]
@@ -230,11 +248,53 @@ def lodo_transfer(rows, names):
     return "\n".join(lines)
 
 
+def full_check(jobs: int):
+    """Apply candidate defaults to the *full* California / Adult datasets
+    (3 seeds, 80/20, 100 trees — the main README benchmark setting)."""
+    from bench_classification import load_adult
+    Xc, yc = fetch_california_housing(return_X_y=True)
+    Xa, ya, _ = load_adult()
+    data = {"california": (Xc, yc.astype(np.float32), "regression"),
+            "adult": (Xa, ya, "binary")}
+    configs = [("default", DEFAULT_PARAMS)]
+    configs += [(f"frac t={t:g}", params_for_threshold(t)) for t in (1e-3, 3e-3)]
+    configs += [(f"chi2 c={c:g}", params_for_threshold(c, "chi2")) for c in (0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)]
+
+    def one(dname, label, params, tree_type, seed):
+        X, y, task = data[dname]
+        Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, random_state=seed)
+        m = ScreeningBooster(n_estimators=100, max_depth=DEPTH, min_samples_leaf=MIN_LEAF,
+                             params=params, tree_type=tree_type, objective=task).fit(Xtr, ytr)
+        if task == "binary":
+            return dname, label, tree_type, roc_auc_score(yte, m.predict_proba(Xte))
+        return dname, label, tree_type, float(np.sqrt(np.mean((yte - m.predict(Xte)) ** 2)))
+
+    tasks = [(d, lab, p, tt, s) for d in data for lab, p in configs
+             for tt in ("non_oblivious", "oblivious") for s in (0, 1, 2)]
+    res = Parallel(n_jobs=jobs, verbose=2)(delayed(one)(*t) for t in tasks)
+    print("\n| config | California RMSE (non-obl / obl) | Adult AUC (non-obl / obl) |\n|---|---|---|")
+    table = {}
+    for lab, _ in configs:
+        cells = []
+        for d in data:
+            v = [np.mean([r[3] for r in res if r[0] == d and r[1] == lab and r[2] == tt])
+                 for tt in ("non_oblivious", "oblivious")]
+            table.setdefault(lab, {})[d] = v
+            cells.append(f"{v[0]:.4f} / {v[1]:.4f}")
+        print(f"| {lab} | " + " | ".join(cells) + " |")
+    out = Path(__file__).parent / "results_screening_full_check.json"
+    out.write_text(json.dumps(table, indent=1))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--full-check", action="store_true")
     ap.add_argument("--jobs", type=int, default=8)
     args = ap.parse_args()
+    if args.full_check:
+        full_check(args.jobs)
+        return
     seeds = [0, 1] if args.quick else [0, 1, 2, 3, 4]
 
     ds = load_datasets(args.quick)
@@ -246,12 +306,12 @@ def main():
     table, summary = summarise(rows)
     print(table)
     for n, s in summary.items():
-        print(f"{n}: chosen t={s['chosen_t']}  chosen mg_rel={s['chosen_mg_rel']}  leaves={s['leaves']}")
+        print(f"{n}: chosen t={s['chosen_t']}  c={s['chosen_c']}  mg_rel={s['chosen_mg_rel']}")
 
     out = Path(__file__).parent / "results_screening_value.json"
     out.write_text(json.dumps({"config": {"n_estimators": N_EST, "lr": LR, "max_depth": DEPTH,
                                           "min_samples_leaf": MIN_LEAF, "lam": LAM,
-                                          "t_grid": T_GRID, "mg_rel_grid": MG_REL, "seeds": seeds},
+                                          "t_grid": T_GRID, "c_grid": C_GRID, "mg_rel_grid": MG_REL, "seeds": seeds},
                                "summary": summary, "rows": rows}, indent=1))
     print(f"saved {out}")
 

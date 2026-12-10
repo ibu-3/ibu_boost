@@ -30,6 +30,7 @@ lives in `sbt.kernels.screening_split_triton` and is loaded lazily.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 
@@ -51,12 +52,49 @@ class ScreeningParams:
     s_r: float = 0.0      # log-scale acceptance width; r = exp(s_r) + 1
     lam: float = 1.0      # L2 reg on hessian
     eps: float = 1e-6
+    # What the screening threshold is applied to (gradients are standardised
+    # per node in boosting mode):
+    #   "fraction": raw_gain / H_total — fraction of the node's gradient
+    #               variance explained; N-invariant (original design).
+    #   "chi2":     raw_gain itself — ~chi^2_1 under the null for a single
+    #               candidate, so a fixed threshold acts like a significance
+    #               test whose required explained fraction shrinks as 1/n.
+    gain_mode: str = "fraction"
+
+    def __post_init__(self):
+        if self.gain_mode not in ("fraction", "chi2"):
+            raise ValueError(f"gain_mode must be 'fraction' or 'chi2', got {self.gain_mode!r}")
 
     def tau(self) -> float:
         return float(np.exp(self.s_w)) + self.eps
 
     def r(self) -> float:
         return float(np.exp(self.s_r)) + 1.0
+
+    def log_r(self) -> float:
+        """ln(r) = ln(1 + exp(s_r)), computed without overflow."""
+        return float(np.logaddexp(0.0, self.s_r))
+
+    def threshold(self) -> float:
+        """Effective acceptance threshold t: a candidate is accepted iff its
+        (normalised) gain exceeds t = tau * ln(r)."""
+        return self.tau() * self.log_r()
+
+    @classmethod
+    def from_threshold(
+        cls, t: float, gain_mode: str = "fraction", s_w: Optional[float] = None,
+        lam: float = 1.0,
+    ) -> "ScreeningParams":
+        """Build params whose effective threshold is t. Only t affects the
+        fitted model; s_w just fixes the (irrelevant) tau/r trade-off and
+        defaults to ln(t), i.e. tau ≈ t and r ≈ e (well-conditioned)."""
+        t = max(float(t), 1e-12)  # t = 0 -> accept every positive gain
+        if s_w is None:
+            s_w = float(np.log(t))
+        tau = float(np.exp(s_w)) + 1e-6
+        x = t / tau
+        s_r = float(np.log(np.expm1(x))) if x < 30 else x  # ln(e^x - 1) ≈ x
+        return cls(s_w=s_w, s_r=s_r, lam=lam, gain_mode=gain_mode)
 
 
 _MISSING_BIN: int = -1  # mirrors binning.MISSING_BIN; kept local to avoid circular import
@@ -184,7 +222,6 @@ def screening_split_numpy(
 
     num_nodes, F, B = hist_G.shape
     tau = params.tau()
-    r = params.r()
     lam = params.lam
 
     G_total = hist_G.sum(axis=2, keepdims=True)   # [N, F, 1]
@@ -238,37 +275,42 @@ def screening_split_numpy(
     raw_gain[..., -1] = -np.inf   # last bin: no right child
     default_dir[..., -1] = 0
 
-    norm_gain = raw_gain / np.maximum(H_total, 1.0)
+    if params.gain_mode == "chi2":
+        norm_gain = raw_gain
+    else:
+        norm_gain = raw_gain / np.maximum(H_total, 1.0)
 
-    # Work with (1 - s) = exp(-norm_gain/tau) directly: computing s first and
-    # then 1 - s cancels catastrophically in float32 once norm_gain/tau > ~17,
-    # which breaks the acceptance test for large r.
-    one_minus_s = np.exp(-np.maximum(norm_gain, 0.0) / tau)
-    s = 1.0 - one_minus_s
-    rho = np.square(np.maximum(1.0 - r * one_minus_s, 0.0))
+    # Numerically stable form: q = r * (1 - s) = exp(ln r - norm_gain / tau).
+    # Forming s first and then 1 - s cancels catastrophically in float32 once
+    # norm_gain/tau > ~17, and r = exp(s_r) + 1 overflows for large thresholds
+    # (e.g. gain_mode="chi2"); the log-space form avoids both.
+    log_r = params.log_r()
+    ng_clipped = np.maximum(norm_gain, 0.0)
+    q = np.exp(np.minimum(log_r - ng_clipped / tau, 50.0))
+    rho = np.square(np.maximum(1.0 - q, 0.0))
     rho[..., -1] = 0.0
     default_dir[..., -1] = 0
 
     # ------------------------------------------------------------------ #
     # Closed-form gradients ∂rho/∂s_w and ∂rho/∂s_r (Phase 3 groundwork)  #
-    # ∂rho/∂s_w = 2*sqrt(rho)*r * (ng*(1-s)/tau) * exp(s_w)               #
-    #           = 2*sqrt(rho)*r * ng*(1-s)/tau * (tau-eps)                 #
-    # ∂rho/∂s_r = -2*sqrt(rho)*(1-s) * (r-1)                              #
+    # With q = r*exp(-ng/tau), rho = (1 - q)^2:                          #
+    # ∂rho/∂s_w = -2*sqrt(rho) * q * ng/tau^2 * (tau - eps)               #
+    # ∂rho/∂s_r = -2*sqrt(rho) * q * (r-1)/r                              #
     # Both are 0 where rho == 0 (non-differentiable, subgradient=0).       #
     # ------------------------------------------------------------------ #
     eps = params.eps
     sqrt_rho = np.sqrt(np.maximum(rho, 0.0))
-    ng_clipped = np.maximum(norm_gain, 0.0)
+    frac_r = -np.expm1(-log_r)          # (r - 1) / r, overflow-free
 
     grad_sw = np.where(
         rho > 0.0,
-        2.0 * sqrt_rho * r * (ng_clipped * one_minus_s / tau) * (tau - eps),
+        -2.0 * sqrt_rho * q * ng_clipped / (tau * tau) * (tau - eps),
         0.0,
     ).astype(np.float32)
 
     grad_sr = np.where(
         rho > 0.0,
-        -2.0 * sqrt_rho * one_minus_s * (r - 1.0),
+        -2.0 * sqrt_rho * q * frac_r,
         0.0,
     ).astype(np.float32)
 
