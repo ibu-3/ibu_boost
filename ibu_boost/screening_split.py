@@ -76,13 +76,21 @@ def build_histogram_numpy(
     Call build_missing_stats() separately to obtain their aggregates.
     """
     N, F = X_binned.shape
-    hist_G = np.zeros((num_nodes, F, num_bins), dtype=np.float32)
-    hist_H = np.zeros((num_nodes, F, num_bins), dtype=np.float32)
-    for f in range(F):
-        valid = X_binned[:, f] >= 0
-        np.add.at(hist_G, (node_id[valid], f, X_binned[valid, f]), g[valid])
-        np.add.at(hist_H, (node_id[valid], f, X_binned[valid, f]), h[valid])
-    return hist_G, hist_H
+    flat, valid = _flat_bin_index(X_binned, node_id, num_bins)
+    size = num_nodes * F * num_bins
+    hist_G = np.bincount(flat, weights=g[:, None].repeat(F, 1)[valid], minlength=size)
+    hist_H = np.bincount(flat, weights=h[:, None].repeat(F, 1)[valid], minlength=size)
+    shape = (num_nodes, F, num_bins)
+    return hist_G.reshape(shape).astype(np.float32), hist_H.reshape(shape).astype(np.float32)
+
+
+def _flat_bin_index(X_binned, node_id, num_bins):
+    """Flattened (node, feat, bin) index for every non-missing entry.
+    np.bincount on this is far faster than np.add.at."""
+    N, F = X_binned.shape
+    valid = X_binned >= 0                                        # [N, F]
+    idx = (node_id.astype(np.int64)[:, None] * F + np.arange(F)) * num_bins + X_binned
+    return idx[valid], valid
 
 
 def build_missing_stats(
@@ -110,12 +118,31 @@ def build_missing_stats(
     return G_miss, H_miss
 
 
+def build_count_histogram_numpy(
+    X_binned: np.ndarray,   # [N, F] int — MISSING_BIN=-1 for NaN
+    node_id: np.ndarray,    # [N] int32
+    num_nodes: int,
+    num_bins: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-(node, feature, bin) sample counts, plus per-(node, feature)
+    missing counts. Used to enforce min_samples_leaf at candidate level."""
+    N, F = X_binned.shape
+    flat, valid = _flat_bin_index(X_binned, node_id, num_bins)
+    hist_C = np.bincount(flat, minlength=num_nodes * F * num_bins)
+    miss_idx = (node_id.astype(np.int64)[:, None] * F + np.arange(F))[~valid]
+    C_miss = np.bincount(miss_idx, minlength=num_nodes * F)
+    return (hist_C.reshape(num_nodes, F, num_bins).astype(np.float32),
+            C_miss.reshape(num_nodes, F).astype(np.float32))
+
+
 def _bounded_gain(raw_gain: np.ndarray, tau: float) -> np.ndarray:
     raw_gain = np.maximum(raw_gain, 0.0)
     return 1.0 - np.exp(-raw_gain / tau)
 
 
 def _trim_square(s: np.ndarray, r: float) -> np.ndarray:
+    # Reference formula only; screening_split_numpy uses the cancellation-free
+    # form 1 - r * exp(-norm_gain / tau).
     return np.square(np.maximum(1.0 - r * (1.0 - s), 0.0))
 
 
@@ -125,6 +152,9 @@ def screening_split_numpy(
     params: ScreeningParams,
     G_miss: Optional[np.ndarray] = None,    # [num_nodes, F] — optional missing stats
     H_miss: Optional[np.ndarray] = None,
+    hist_C: Optional[np.ndarray] = None,    # [num_nodes, F, num_bins] sample counts
+    C_miss: Optional[np.ndarray] = None,    # [num_nodes, F] missing counts
+    min_child: int = 0,
 ) -> dict:
     """Reference implementation: cumsum scan + Trim-and-Square per (node, feat),
     then per-node reduction across (feat, bin).
@@ -132,6 +162,10 @@ def screening_split_numpy(
     When G_miss / H_miss are provided, each candidate split evaluates BOTH
     possible directions for missing values (left or right) and uses the
     direction that gives the higher gain (XGBoost-style default direction).
+
+    When hist_C is provided and min_child > 0, candidates (and missing
+    directions) that would leave fewer than min_child samples in either child
+    are excluded before selection, as in LightGBM's min_data_in_leaf.
 
     Returns
     -------
@@ -186,13 +220,32 @@ def screening_split_numpy(
         raw_gain = (G_L ** 2) / (H_L + lam) + (G_R ** 2) / (H_R + lam) - parent
         default_dir = np.zeros((num_nodes, F, B), dtype=np.int8)
 
+    if hist_C is not None and min_child > 0:
+        C_total = hist_C.sum(axis=2, keepdims=True)
+        C_L = np.cumsum(hist_C, axis=2)
+        C_R = C_total - C_L
+        if G_miss is not None and H_miss is not None:
+            Cm = (C_miss if C_miss is not None else np.zeros(G_miss.shape, np.float32))[:, :, np.newaxis]
+            ok_A = (C_L + Cm >= min_child) & (C_R >= min_child)
+            ok_B = (C_L >= min_child) & (C_R + Cm >= min_child)
+            gain_A = np.where(ok_A, gain_A, -np.inf)
+            gain_B = np.where(ok_B, gain_B, -np.inf)
+            raw_gain = np.maximum(gain_A, gain_B)
+            default_dir = (gain_B > gain_A).astype(np.int8)
+        else:
+            raw_gain = np.where((C_L >= min_child) & (C_R >= min_child), raw_gain, -np.inf)
+
     raw_gain[..., -1] = -np.inf   # last bin: no right child
     default_dir[..., -1] = 0
 
     norm_gain = raw_gain / np.maximum(H_total, 1.0)
 
-    s = _bounded_gain(norm_gain, tau)
-    rho = _trim_square(s, r)
+    # Work with (1 - s) = exp(-norm_gain/tau) directly: computing s first and
+    # then 1 - s cancels catastrophically in float32 once norm_gain/tau > ~17,
+    # which breaks the acceptance test for large r.
+    one_minus_s = np.exp(-np.maximum(norm_gain, 0.0) / tau)
+    s = 1.0 - one_minus_s
+    rho = np.square(np.maximum(1.0 - r * one_minus_s, 0.0))
     rho[..., -1] = 0.0
     default_dir[..., -1] = 0
 
@@ -209,21 +262,27 @@ def screening_split_numpy(
 
     grad_sw = np.where(
         rho > 0.0,
-        2.0 * sqrt_rho * r * (ng_clipped * (1.0 - s) / tau) * (tau - eps),
+        2.0 * sqrt_rho * r * (ng_clipped * one_minus_s / tau) * (tau - eps),
         0.0,
     ).astype(np.float32)
 
     grad_sr = np.where(
         rho > 0.0,
-        -2.0 * sqrt_rho * (1.0 - s) * (r - 1.0),
+        -2.0 * sqrt_rho * one_minus_s * (r - 1.0),
         0.0,
     ).astype(np.float32)
 
-    flat = rho.reshape(num_nodes, F * B)
-    best_flat = flat.argmax(axis=1)
+    # Select by normalised gain, not by rho. rho is a non-decreasing function
+    # of norm_gain, so the max-gain candidate is accepted iff any candidate is
+    # (identical result in exact arithmetic) — but rho saturates to 1.0 in
+    # float32 when tau is small, and argmax over tied rho would then return
+    # the first saturated candidate instead of the best one.
+    key = np.where(np.isfinite(norm_gain), norm_gain, -np.inf)
+    key[..., -1] = -np.inf
+    best_flat = key.reshape(num_nodes, F * B).argmax(axis=1)
     best_feat = (best_flat // B).astype(np.int32)
     best_bin = (best_flat % B).astype(np.int32)
-    best_rho = flat.max(axis=1).astype(np.float32)
+    best_rho = rho.reshape(num_nodes, F * B)[np.arange(num_nodes), best_flat].astype(np.float32)
     accepted = best_rho > 0.0
 
     # Per-node scalar: default direction at the winning (feat, bin).

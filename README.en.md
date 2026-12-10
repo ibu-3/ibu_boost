@@ -10,7 +10,7 @@ numerical consistency tests.
 
 **This is a research prototype**, not a drop-in replacement for LightGBM or
 XGBoost. On the datasets tested so far it is within ~0.4pp AUC of LightGBM
-on binary classification (on par with XGBoost) and ~4% RMSE behind on
+on binary classification (on par with XGBoost) and ~2.6% RMSE behind on
 regression (see [Benchmarks](#benchmarks) below). What it offers is a different way of asking the split-selection
 question: instead of picking the relatively best candidate, each candidate
 is scored by an absolute relevance value, and a node where all candidates
@@ -100,11 +100,11 @@ Non-oblivious tree, NumPy backend:
 
 | Model | RMSE | Train time |
 |-------|------|------------|
-| **ScreeningBooster** | 0.4894 ± 0.0064 | 9.4 s |
+| **ScreeningBooster** | 0.4832 ± 0.0044 | 13.2 s |
 | LightGBM 4.x | 0.4711 ± 0.0042 | 0.8 s |
 | XGBoost 2.x | 0.4713 ± 0.0047 | 0.2 s |
 
-SBT is within **~3.9% RMSE** of LightGBM. The training-time gap (~20×
+SBT is within **~2.6% RMSE** of LightGBM. The training-time gap (~20×
 slower) is mostly because SBT is pure NumPy/Python while LightGBM and
 XGBoost are C++; see GPU section below.
 
@@ -112,7 +112,7 @@ XGBoost are C++; see GPU section below.
 
 | Model | AUC-ROC | Accuracy | accept_rate |
 |-------|---------|----------|-------------|
-| **SBT non-oblivious** | 0.9244 ± 0.0012 | 0.870 | 4.8% |
+| **SBT non-oblivious** | 0.9249 ± 0.0010 | 0.870 | 4.7% |
 | **SBT oblivious** | 0.9177 ± 0.0012 | 0.863 | 5.4% |
 | LightGBM | 0.9281 ± 0.0007 | 0.874 | — |
 | XGBoost | 0.9251 ± 0.0009 | 0.872 | — |
@@ -121,7 +121,7 @@ XGBoost are C++; see GPU section below.
 
 | Model | AUC-ROC | Accuracy |
 |-------|---------|----------|
-| **SBT non-oblivious** | 0.8807 ± 0.0086 | 0.822 |
+| **SBT non-oblivious** | 0.8688 ± 0.0207 | 0.835 |
 | **SBT oblivious** | 0.8718 ± 0.0179 | 0.818 |
 | LightGBM | 0.8689 ± 0.0183 | 0.824 |
 | XGBoost | 0.8704 ± 0.0183 | 0.810 |
@@ -136,8 +136,8 @@ Warm Triton cache (first run adds ~1.5 s of JIT compilation); torch 2.11 + trito
 
 | Backend | RMSE | Train time | Speedup |
 |---------|------|------------|---------|
-| NumPy (CPU) | 0.5272 ± 0.0048 | 4.77 s | 1× |
-| **Triton (RTX 4060 Ti)** | **0.5272 ± 0.0048** | **1.52 s** | **2.95×** |
+| NumPy (CPU) | 0.5272 ± 0.0048 | 2.62 s | 1× |
+| **Triton (RTX 4060 Ti)** | **0.5272 ± 0.0048** | **1.67 s** | **1.57×** |
 
 RMSE is numerically identical across backends (atol < 1e-3, enforced by
 `tests/test_triton_consistency.py`).
@@ -149,11 +149,12 @@ N=65536, F=8, B=255, 10% missing:
 
 | Backend | Time / call | Speedup |
 |---------|-------------|---------|
-| NumPy (CPU) | 17.4 ms | 1× |
-| **Triton (RTX 4060 Ti)** | 0.46 ms | **38×** |
+| NumPy (CPU) | 17.6 ms | 1× |
+| **Triton (RTX 4060 Ti)** | 0.58 ms | **30×** |
 
-The kernel-level speedup (38×; 51× was measured with older torch/Triton)
-is much larger than the end-to-end speedup (2.95×) because Python-side overhead — sample routing, leaf
+The kernel-level speedup (30×; 51× was measured with older torch/Triton)
+is much larger than the end-to-end speedup (1.57×; the CPU path got ~3×
+faster in v0.1.2 via `np.bincount` histograms) because Python-side overhead — sample routing, leaf
 value computation, tensor slicing — still runs on CPU. See
 [`REPORT_M6.md`](benchmarks/REPORT_M6.md) for the full breakdown.
 
@@ -214,6 +215,21 @@ Regression on California Housing (continuous features) was essentially
 unaffected. Both bugs are covered by `tests/test_routing_consistency.py`
 and `tests/test_binning.py`.
 
+## Split selection fixes (v0.1.2)
+
+1. **`min_samples_leaf` is enforced when selecting a candidate**, not after.
+   Previously, if the max-gain split violated it the node became a leaf even
+   when valid candidates existed; on noisy data trees averaged 2.4 leaves at
+   `max_depth=6`. Now invalid candidates are masked (LightGBM-style).
+2. **Selection by normalised gain, not ρ.** ρ saturates to 1.0 in float32 for
+   small τ, so `argmax(ρ)` could pick a non-maximal split; `1 − s` is also now
+   computed as `exp(−norm_gain/τ)` to avoid cancellation.
+3. **`np.bincount` histograms**: ~3× faster CPU path.
+
+California RMSE 0.4894 → 0.4832. Titanic AUC dropped 0.8807 → 0.8688: the
+earlier value most likely benefited from the accidental shallow trees acting
+as regularisation on 1.3k rows.
+
 ## Key features
 
 - **Absolute split rejection**: `max(ρ) == 0` → node becomes a leaf
@@ -262,10 +278,14 @@ ScreeningBooster(
 These are unresolved and are the natural next directions.
 
 1. **Does screening add anything over plain argmax-gain?** With the
-   v0.1.1 fixes SBT is within ~0.4pp AUC of LightGBM on Adult and ~4%
-   RMSE on California Housing. The boosting default `s_r=−6`
-   (`r≈1.0025`) is very permissive, so the screening threshold is close
-   to a no-op on most nodes. The open question is now whether tighter,
+   v0.1.1/v0.1.2 fixes SBT is within ~0.3pp AUC of LightGBM on Adult and
+   ~2.6% RMSE on California Housing. Screening is mathematically equivalent
+   to "take the max-gain split; reject the node if its normalised gain is
+   below `t = τ·ln(r)`" — `(s_w, s_r)` act only through `t`
+   (`tests/test_screening_threshold.py`). Because gradients are standardised
+   per node, `t` is a floor on the *fraction of the node's gradient variance
+   explained*, unlike LightGBM's absolute `min_gain_to_split`. The boosting
+   default `s_r=−6` gives `t≈3.4e-4`, close to a no-op. The open question is now whether tighter,
    well-calibrated screening improves generalisation (e.g. on noisy or
    small data) versus `min_gain_to_split` — previously masked by the
    bugs above.
@@ -299,6 +319,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | M6: Triton GPU kernels (histogram + screening fused) | ✅ |
 | M7: Batched multi-node GPU dispatch + full GPU pipeline (3.15× E2E) | ✅ |
 | v0.1.1: Fix predict routing + low-cardinality binning (Adult AUC 0.78 → 0.92) | ✅ |
+| v0.1.2: Candidate-level min_samples_leaf, gain-based selection, bincount histograms | ✅ |
 | Phase 2: Learnable `(s_w, s_r)` via differentiable surrogate | 🔜 |
 
 ## License
