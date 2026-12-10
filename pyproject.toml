@@ -50,6 +50,7 @@ triton = [
 dev = [
     "pytest>=8.0",
     "scikit-learn>=1.3",
+    "pandas>=2.0",
     "lightgbm>=4.0",
     "xgboost>=2.0",
 ]
