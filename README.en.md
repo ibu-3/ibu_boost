@@ -285,10 +285,12 @@ These are unresolved and are the natural next directions.
    (`tests/test_screening_threshold.py`). Because gradients are standardised
    per node, `t` is a floor on the *fraction of the node's gradient variance
    explained*, unlike LightGBM's absolute `min_gain_to_split`. The boosting
-   default `s_r=−6` gives `t≈3.4e-4`, close to a no-op. The open question is now whether tighter,
-   well-calibrated screening improves generalisation (e.g. on noisy or
-   small data) versus `min_gain_to_split` — previously masked by the
-   bugs above.
+   default `s_r=−6` gives `t≈3.4e-4`, close to a no-op. Findings
+   ([`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md), Japanese):
+   - On small, noisy data, a tuned t helps about as much as a tuned `min_gain_to_split`.
+   - A fixed t hurts on large data, because the explained fraction needed
+     for significance shrinks as ~1/n_node.
+   - Next: an n-aware threshold (standardised raw_gain > c, i.e. a χ²-style test).
 
 2. **Behaviour on larger / harder tabular benchmarks.** All current
    experiments are on small-to-medium datasets — California Housing
