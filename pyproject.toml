@@ -55,9 +55,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ibusan100/ibu_boost"
-Repository = "https://github.com/ibusan100/ibu_boost"
-"Bug Tracker" = "https://github.com/ibusan100/ibu_boost/issues"
+Homepage = "https://github.com/ibu-3/ibu_boost"
+Repository = "https://github.com/ibu-3/ibu_boost"
+"Bug Tracker" = "https://github.com/ibu-3/ibu_boost/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
