@@ -440,9 +440,11 @@ class ScreeningTree:
             node = root
             while not node.is_leaf:
                 x_val = X[i, node.split_feature]
-                if np.isnan(x_val):
+                # Must mirror Binner.transform (searchsorted side="right"):
+                # x == threshold lands in the bin above split_bin → right child.
+                if not np.isfinite(x_val):  # Binner treats NaN/±Inf as missing
                     child_id = node.right_child if node.default_dir == 1 else node.left_child
-                elif x_val <= node.split_threshold:
+                elif x_val < node.split_threshold:
                     child_id = node.left_child
                 else:
                     child_id = node.right_child
