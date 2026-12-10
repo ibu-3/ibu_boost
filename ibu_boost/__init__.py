@@ -45,7 +45,7 @@ __all__ = [
     "build_missing_stats_triton",
 ]
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 
 def __getattr__(name: str):

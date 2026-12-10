@@ -130,6 +130,10 @@ def _screening_split_kernel(
     BEST_RHO_ptr,         # [num_nodes, F] f32 — output
     BEST_BIN_ptr,         # [num_nodes, F] i32 — output
     BEST_DIR_ptr,         # [num_nodes, F] i32 — output (0=miss->left, 1=miss->right)
+    BEST_NORM_ptr,        # [num_nodes, F] f32 — output: normalised gain at best bin
+    HC_ptr,               # [num_nodes, F, B_ACT] f32 — sample counts per bin
+    CM_ptr,               # [num_nodes, F] f32 — missing counts
+    min_child,            # f32 — min samples per child (0 disables)
     s_w: tl.constexpr,
     s_r: tl.constexpr,
     lam,
@@ -167,6 +171,17 @@ def _screening_split_kernel(
     # XGBoost-style: evaluate both missing-value directions, take the better one.
     gain_A = (G_L + gm) * (G_L + gm) / (H_L + hm + lam) + G_R * G_R / (H_R + lam) - parent
     gain_B = G_L * G_L / (H_L + lam) + (G_R + gm) * (G_R + gm) / (H_R + hm + lam) - parent
+    # min_samples_leaf at candidate level (LightGBM-style min_data_in_leaf)
+    c = tl.load(HC_ptr + base + bins, mask=valid, other=0.0)
+    cm = tl.load(CM_ptr + mf_idx)
+    C_total = tl.sum(c, axis=0)
+    C_L = tl.cumsum(c, axis=0)
+    C_R = C_total - C_L
+    ok_A = ((C_L + cm) >= min_child) & (C_R >= min_child)
+    ok_B = (C_L >= min_child) & ((C_R + cm) >= min_child)
+    gain_A = tl.where(ok_A, gain_A, -1.0e30)
+    gain_B = tl.where(ok_B, gain_B, -1.0e30)
+
     raw = tl.maximum(gain_A, gain_B)
     dir_right = gain_B > gain_A  # True → miss goes right at this split
 
@@ -176,15 +191,22 @@ def _screening_split_kernel(
 
     tau = tl.exp(s_w) + eps
     r   = tl.exp(s_r) + 1.0
-    s   = 1.0 - tl.exp(-norm / tau)
-    rho = tl.maximum(1.0 - r * (1.0 - s), 0.0)
+    # (1 - s) = exp(-norm/tau) computed directly — forming s first and then
+    # 1 - s cancels catastrophically in float32 once norm/tau > ~17.
+    one_minus_s = tl.exp(-norm / tau)
+    rho = tl.maximum(1.0 - r * one_minus_s, 0.0)
     rho = rho * rho
 
     # Zero out: last actual bin (no right child) + padding bins
-    rho = tl.where(valid & (bins < (B_ACT - 1)), rho, 0.0)
+    splittable = valid & (bins < (B_ACT - 1)) & (ok_A | ok_B)
+    rho = tl.where(splittable, rho, 0.0)
 
-    best_idx = tl.argmax(rho, axis=0)
-    best_val = tl.max(rho, axis=0)
+    # Select by normalised gain (rho is monotone in it but saturates to 1.0
+    # in float32 for small tau, which would make argmax(rho) pick ties).
+    key = tl.where(splittable, norm, -1.0)
+    best_idx = tl.argmax(key, axis=0)
+    best_norm = tl.max(key, axis=0)
+    best_val = tl.sum(tl.where(bins == best_idx, rho, 0.0), axis=0)
 
     # Gather default_dir at the winning bin.
     best_dir = tl.sum(tl.where(bins == best_idx, dir_right.to(tl.int32), 0), axis=0)
@@ -193,6 +215,7 @@ def _screening_split_kernel(
     tl.store(BEST_RHO_ptr + out_idx, best_val)
     tl.store(BEST_BIN_ptr + out_idx, best_idx.to(tl.int32))
     tl.store(BEST_DIR_ptr + out_idx, best_dir)
+    tl.store(BEST_NORM_ptr + out_idx, best_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +287,9 @@ def screening_split_triton(
     params: ScreeningParams,
     G_miss: Optional[torch.Tensor] = None,    # [num_nodes, F]
     H_miss: Optional[torch.Tensor] = None,
+    hist_C: Optional[torch.Tensor] = None,    # [num_nodes, F, B] sample counts
+    C_miss: Optional[torch.Tensor] = None,    # [num_nodes, F] missing counts
+    min_child: int = 0,
 ) -> dict:
     """Run the screening transform on pre-built histograms.
 
@@ -285,20 +311,28 @@ def screening_split_triton(
     best_rho_per_feat = torch.empty((num_nodes, F), device=dev, dtype=torch.float32)
     best_bin_per_feat = torch.empty((num_nodes, F), device=dev, dtype=torch.int32)
     best_dir_per_feat = torch.empty((num_nodes, F), device=dev, dtype=torch.int32)
+    best_norm_per_feat = torch.empty((num_nodes, F), device=dev, dtype=torch.float32)
+    if hist_C is None:
+        hist_C = torch.zeros_like(hist_G)
+        min_child = 0
+    if C_miss is None:
+        C_miss = torch.zeros((num_nodes, F), device=dev, dtype=torch.float32)
 
     B_POW2 = _next_pow2(B)
     grid   = (num_nodes, F)
     _screening_split_kernel[grid](
         hist_G.contiguous(), hist_H.contiguous(),
         G_miss.contiguous(), H_miss.contiguous(),
-        best_rho_per_feat, best_bin_per_feat, best_dir_per_feat,
+        best_rho_per_feat, best_bin_per_feat, best_dir_per_feat, best_norm_per_feat,
+        hist_C.contiguous(), C_miss.contiguous(), float(min_child),
         float(params.s_w), float(params.s_r),
         float(params.lam), float(params.eps),
         F=F, B_ACT=B, B_POW2=B_POW2,
     )
 
     # Host-side reduction: argmax over feature axis (F values per node — trivial)
-    best_rho, best_feat = best_rho_per_feat.max(dim=1)
+    best_feat = best_norm_per_feat.argmax(dim=1)
+    best_rho = best_rho_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1)
     best_bin = best_bin_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1)
     best_dir = best_dir_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1)
     accepted = best_rho > 0.0

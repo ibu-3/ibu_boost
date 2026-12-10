@@ -26,6 +26,7 @@ from .binning import Binner
 from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
 from .screening_split import (
     ScreeningParams,
+    build_count_histogram_numpy,
     build_histogram_numpy,
     build_missing_stats,
     screening_split_numpy,
@@ -298,7 +299,12 @@ class ScreeningTree:
 
             hG, hH = build_histogram_triton(X_t, g_t, h_t, nid_t.int(), K, num_bins)
             Gm, Hm = build_missing_stats_triton(X_t, g_t, h_t, nid_t.int(), K)
-            out    = screening_split_triton(hG, hH, self.params, Gm, Hm)
+            ones   = torch.ones_like(g_t)
+            hC, _  = build_histogram_triton(X_t, ones, ones, nid_t.int(), K, num_bins)
+            Cm, _  = build_missing_stats_triton(X_t, ones, ones, nid_t.int(), K)
+            out    = screening_split_triton(hG, hH, self.params, Gm, Hm,
+                                            hist_C=hC, C_miss=Cm,
+                                            min_child=self.min_samples_leaf)
 
             return [{
                 "best_feat":        out["best_feat"][i:i+1].cpu().numpy(),
@@ -314,7 +320,11 @@ class ScreeningTree:
                 nid = np.zeros(len(g_n), dtype=np.int32)
                 hG, hH = build_histogram_numpy(X_node, g_n, h_n, nid, 1, num_bins)
                 Gm, Hm = build_missing_stats(X_node, g_n, h_n, nid, 1)
-                results.append(screening_split_numpy(hG, hH, self.params, Gm, Hm))
+                hC, Cm = build_count_histogram_numpy(X_node, nid, 1, num_bins)
+                results.append(screening_split_numpy(
+                    hG, hH, self.params, Gm, Hm,
+                    hist_C=hC, C_miss=Cm, min_child=self.min_samples_leaf,
+                ))
             return results
 
     # ------------------------------------------------------------------ #
