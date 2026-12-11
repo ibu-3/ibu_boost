@@ -39,7 +39,8 @@ CLF = [44089, 44120, 44121, 44122, 44123, 44125, 44126, 44128, 44129, 44130,
        45022, 45021, 45020, 45019, 45028, 45026]
 REG = [44132, 44133, 44134, 44136, 44137, 44138, 44139, 44140, 44141, 44142,
        44143, 44144, 44145, 44146, 44147, 44148, 45032, 45033, 45034]
-MODELS = ("sbt", "lgbm", "xgb", "sbt_lw")   # sbt_lw: growth="leafwise"
+MODELS = ("sbt", "lgbm", "xgb", "sbt_lw", "sbt_ss")
+# sbt_lw: growth="leafwise" (+ shrinkage in the search); sbt_ss: sbt_lw + row/column subsampling
 MAX_ROUNDS, PATIENCE = 1000, 50
 
 
@@ -97,6 +98,12 @@ def sample_config(model: str, rng: np.random.Generator, first: bool) -> dict:
                 "min_samples_leaf": int(rng.choice([1, 2, 5, 10, 20, 50, 100])),
                 "c": float(rng.choice([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])),
                 "lam": lu(1e-2, 10.0)}
+    if model == "sbt_ss":
+        cfg = sample_config("sbt_lw", rng, first)
+        if not first:
+            cfg.update(subsample=float(rng.uniform(0.5, 1.0)),
+                       colsample_bytree=float(rng.uniform(0.5, 1.0)))
+        return cfg
     if model == "sbt_lw":
         if first:
             return {"learning_rate": 0.1, "max_leaves": 31, "min_samples_leaf": 20, "c": 2.0, "lam": 1.0}
@@ -128,11 +135,11 @@ def sample_config(model: str, rng: np.random.Generator, first: bool) -> dict:
 def fit_predict(model, task, cfg, Xtr, ytr, Xva=None, yva=None, Xte=None, tuned=False):
     """Fit; return (val_loss or nan, test predictions [prob for clf])."""
     clf = task == "clf"
-    if model in ("sbt", "sbt_lw"):
+    if model in ("sbt", "sbt_lw", "sbt_ss"):
         from ibu_boost import ScreeningBooster
         from ibu_boost.screening_split import ScreeningParams
         cfg = dict(cfg); c = cfg.pop("c", 2.0); lam = cfg.pop("lam", 1.0)
-        if model == "sbt_lw":
+        if model in ("sbt_lw", "sbt_ss"):
             cfg.update(growth="leafwise", max_depth=64)
         kw = dict(params=ScreeningParams.from_threshold(c, gain_mode="chi2", lam=lam),
                   objective="binary" if clf else "regression", **cfg)
@@ -208,8 +215,8 @@ def summarize(rows, mode):
         by[r["did"]][r["model"]].append(r)
         meta[r["did"]] = (r["name"], r["task"], r["n_train"], r["n_features"])
     lines = [f"## mode = {mode}", "",
-             "| dataset | task | n_train | F | metric | SBT | LightGBM | XGBoost | SBT leaf-wise |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| dataset | task | n_train | F | metric | SBT | LightGBM | XGBoost | SBT leaf-wise | SBT leaf-wise + subsampling |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     wins = collections.Counter(); ranks = collections.defaultdict(list)
     for did in sorted(by, key=lambda d: (meta[d][1], meta[d][0])):
         name, task, ntr, F = meta[did]

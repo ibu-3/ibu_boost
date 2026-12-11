@@ -128,6 +128,7 @@ class ScreeningTree:
         self._h_gpu = None   # pre-loaded CUDA tensor (float32 raw hessians)
         self._y_gpu = None   # pre-loaded CUDA tensor (float32 targets, standalone)
         self._mode: str = "standalone"   # "standalone" | "boosting"
+        self._feature_map = None         # column subsampling: local -> original
 
     # ------------------------------------------------------------------ #
     # Public fit interfaces                                                #
@@ -175,6 +176,7 @@ class ScreeningTree:
         X_gpu=None,
         g_gpu=None,
         h_gpu=None,
+        feature_map=None,
     ) -> "ScreeningTree":
         """Boosting mode: g/h supplied externally; leaf = −G/(H+λ).
 
@@ -188,6 +190,9 @@ class ScreeningTree:
         X_gpu   : optional pre-loaded GPU tensor for X_binned (skips re-upload).
         g_gpu   : optional pre-loaded GPU tensor for g (skips per-round upload).
         h_gpu   : optional pre-loaded GPU tensor for h.
+        feature_map: optional int array; column j of X_binned / X_gpu is
+                  original feature feature_map[j] (column subsampling).
+                  Splits are stored with original feature indices.
         """
         if g_gpu is None:
             g = np.asarray(g, dtype=np.float32)
@@ -205,6 +210,7 @@ class ScreeningTree:
             self._binner = Binner(self.num_bins)
             X_binned = self._binner.fit_transform(X).astype(np.int32)
 
+        self._feature_map = None if feature_map is None else np.asarray(feature_map, np.int64)
         if self._device == "cuda":
             import torch
             g = g_gpu if g_gpu is not None else torch.from_numpy(g).cuda()
@@ -428,8 +434,12 @@ class ScreeningTree:
                 })
             return results
 
+        fmap = getattr(self, "_feature_map", None)
+        local_feat = {}
+
         def apply_split(nd, r):
-            nd.split_feature = r["feat"]
+            local_feat[nd.node_id] = r["feat"]
+            nd.split_feature = r["feat"] if fmap is None else int(fmap[r["feat"]])
             nd.split_bin = r["bin"]
             nd.split_threshold = self._binner.threshold(nd.split_feature, nd.split_bin)
             nd.default_dir = r["dd"]
@@ -447,7 +457,7 @@ class ScreeningTree:
             feat_of = np.zeros(M, np.int64); bin_of = np.zeros(M, np.int64)
             dd_of = np.zeros(M, np.int64); left_of = np.full(M, -1, np.int64)
             for p in split_nodes:
-                feat_of[p.node_id] = p.split_feature; bin_of[p.node_id] = p.split_bin
+                feat_of[p.node_id] = local_feat[p.node_id]; bin_of[p.node_id] = p.split_bin
                 dd_of[p.node_id] = int(p.default_dir == 1); left_of[p.node_id] = p.left_child
             if cuda:
                 tab = torch.from_numpy(np.stack([left_of, feat_of, bin_of, dd_of])).to(dev)
@@ -610,6 +620,25 @@ class ScreeningTree:
             # Binner treats NaN/±Inf as missing → default direction.
             missing = ~np.isfinite(x)
             go_right = np.where(missing, ddir[nd], x >= thr[nd])
+            node[active] = np.where(go_right, right[nd], left[nd])
+            active = ~leaf[node]
+        return val[node]
+
+    def predict_binned(self, X_binned: np.ndarray) -> np.ndarray:
+        """Predict from already-binned features (same routing as training:
+        bin > split_bin -> right, missing bin -> default direction)."""
+        feat, _thr, left, right, ddir, leaf, val = self._node_arrays()
+        sbin = np.zeros(len(leaf), np.int64)
+        for nd in self._nodes:
+            if not nd.is_leaf:
+                sbin[nd.node_id] = nd.split_bin
+        node = np.zeros(len(X_binned), dtype=np.int64)
+        rows = np.arange(len(X_binned))
+        active = ~leaf[node]
+        while active.any():
+            r, nd = rows[active], node[active]
+            x = X_binned[r, feat[nd]]
+            go_right = np.where(x < 0, ddir[nd], x > sbin[nd])
             node[active] = np.where(go_right, right[nd], left[nd])
             active = ~leaf[node]
         return val[node]

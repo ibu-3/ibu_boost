@@ -88,3 +88,39 @@ def test_booster_leafwise_and_shrinkage_run():
     assert np.isfinite(m.predict(X)).all()
     with pytest.raises(ValueError):
         ScreeningBooster(growth="leafwise", tree_type="oblivious")
+
+
+# ---- row / column subsampling --------------------------------------------
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_predict_binned_matches_predict(missing):
+    X, y = _data(missing=missing)
+    m = ScreeningBooster(n_estimators=5, growth="leafwise", max_leaves=20, max_depth=64).fit(X, y)
+    Xb = m._binner.transform(X).astype(np.int32)
+    for t in m.trees_:
+        np.testing.assert_allclose(t.predict_binned(Xb), t.predict(X), atol=1e-7)
+
+
+@pytest.mark.parametrize("growth", ["depthwise", "leafwise"])
+def test_subsampling_runs_deterministic_and_maps_features(growth):
+    X, y = _data()
+    kw = dict(n_estimators=15, growth=growth, max_depth=64 if growth == "leafwise" else 6,
+              subsample=0.7, colsample_bytree=0.5, random_state=3)
+    a = ScreeningBooster(**kw).fit(X, y)
+    b = ScreeningBooster(**kw).fit(X, y)
+    np.testing.assert_array_equal(a.predict(X), b.predict(X))
+    full = ScreeningBooster(n_estimators=15, growth=growth,
+                            max_depth=64 if growth == "leafwise" else 6).fit(X, y)
+    assert not np.allclose(a.predict(X), full.predict(X))
+    for t in a.trees_:   # each tree splits on at most 3 of the 6 features
+        feats = {nd.split_feature for nd in t._nodes if not nd.is_leaf}
+        assert len(feats) <= 3 and all(0 <= f < 6 for f in feats)
+    # training fit still improves
+    assert np.mean((y - a.predict(X)) ** 2) < 0.7 * np.var(y)
+
+
+def test_subsample_one_is_identity():
+    X, y = _data()
+    a = ScreeningBooster(n_estimators=10).fit(X, y)
+    b = ScreeningBooster(n_estimators=10, subsample=1.0, colsample_bytree=1.0).fit(X, y)
+    np.testing.assert_array_equal(a.predict(X), b.predict(X))
