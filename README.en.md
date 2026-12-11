@@ -306,12 +306,11 @@ These are unresolved and are the natural next directions.
    across dataset sizes. There is no evidence yet that it improves accuracy
    on large data.
 
-2. **Behaviour on larger / harder tabular benchmarks.** All current
-   experiments are on small-to-medium datasets — California Housing
-   (20k), Adult (48k), Titanic (1.3k). Larger and more diverse
-   benchmarks such as Higgs (11M), KDD, and high-cardinality
-   recommender-style data are untested. Both accuracy and the ~40×
-   kernel speedup are likely to behave differently at those scales.
+2. **Speed at scale.** On 100k–2M rows accuracy stays on par with
+   LightGBM / XGBoost (Higgs 0.8068 vs 0.8066 AUC; covertype −0.7pp), but
+   training is 4–45× slower than XGBoost on GPU. Histogram subtraction and
+   GPU-side sample routing are the next steps
+   ([`REPORT_large.md`](benchmarks/REPORT_large.md), Japanese).
 
 3. **Learnable `(s_w, s_r)`.** The closed-form gradients
    `∂ρ/∂s_w` and `∂ρ/∂s_r` are already implemented in
