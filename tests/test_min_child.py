@@ -35,7 +35,7 @@ def test_no_accepted_split_is_discarded(missing):
     for tree in m.trees_:
         accepted = sum(1 for n in tree.diagnostics.nodes if n.split_found)
         assert accepted == tree.n_nodes - tree.n_leaves
-        leaf_sizes = [len(n.sample_idx) for n in tree._nodes if n.is_leaf]
+        leaf_sizes = [n.n_samples for n in tree._nodes if n.is_leaf]
         assert min(leaf_sizes) >= 20
     assert np.mean([t.n_leaves for t in m.trees_]) > 10
 
