@@ -97,6 +97,30 @@ class ScreeningParams:
         return cls(s_w=s_w, s_r=s_r, lam=lam, gain_mode=gain_mode)
 
 
+#: How boosting gradients are normalised per node before split search.
+#:   "weighted" (default): h' = h / mean(h); g' = g / s with
+#:       s^2 = mean((g - mu h')^2 / h'),  mu = sum(g) / sum(h')
+#:     No centring, so the split ranking equals XGBoost's gain ranking (λ
+#:     rescaled by mean(h)); s makes the gain ~chi^2_1 under the null.
+#:   "centered" (v0.1–v0.3): g' = (g - mean g) / std g. Unweighted centring
+#:     changes the split ranking when h varies across samples (classification).
+GRAD_NORMALIZATION: str = "weighted"
+
+
+def normalize_gh_numpy(g: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-node gradient / hessian normalisation (see GRAD_NORMALIZATION)."""
+    h_mean = float(h.mean()) + 1e-8
+    h_n = h / h_mean
+    if GRAD_NORMALIZATION == "centered":
+        g_c = g - g.mean()
+        g_n = g_c / (float(np.std(g_c)) + 1e-8)
+    else:
+        mu = float(g.sum()) / (float(h_n.sum()) + 1e-12)
+        s = float(np.sqrt(np.mean((g - mu * h_n) ** 2 / np.maximum(h_n, 1e-12)))) + 1e-8
+        g_n = g / s
+    return g_n.astype(np.float32), h_n.astype(np.float32)
+
+
 _MISSING_BIN: int = -1  # mirrors binning.MISSING_BIN; kept local to avoid circular import
 
 

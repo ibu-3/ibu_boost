@@ -362,8 +362,13 @@ def normalize_gh_batched_gpu(
     h_raw: torch.Tensor,   # [N_total] float32 — raw hessians (gathered)
     nid_t: torch.Tensor,   # [N_total] int64  — node assignment per sample
     K: int,                # number of nodes in this batch
+    weighted: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Boosting mode: per-node normalise g (mean=0, std=1) and h (mean=1) on GPU.
+    """Boosting mode: per-node normalise g and h (mean=1) on GPU.
+
+    weighted=False: g centred and scaled to std 1 (ObliviousTree).
+    weighted=True:  g / s without centring — see
+                    screening_split.GRAD_NORMALIZATION (ScreeningTree).
 
     Equivalent to ScreeningTree.fit_gradients' g_fn but fully on-device;
     no CPU→GPU transfer of g/h is needed when the raw tensors are pre-loaded.
@@ -371,6 +376,18 @@ def normalize_gh_batched_gpu(
     nid = nid_t.long()
     dev = g_raw.device
     counts = torch.bincount(nid, minlength=K).float()        # [K]
+
+    if weighted:
+        h_sum = torch.zeros(K, device=dev, dtype=torch.float32).scatter_add_(0, nid, h_raw)
+        h_norm = h_raw / (h_sum / counts + 1e-8)[nid]
+        g_sum = torch.zeros(K, device=dev, dtype=torch.float32).scatter_add_(0, nid, g_raw)
+        hn_sum = torch.zeros(K, device=dev, dtype=torch.float32).scatter_add_(0, nid, h_norm)
+        mu = g_sum / (hn_sum + 1e-12)
+        r = g_raw - mu[nid] * h_norm
+        q = torch.zeros(K, device=dev, dtype=torch.float32).scatter_add_(
+            0, nid, r * r / h_norm.clamp_min(1e-12))
+        s = (q / counts).sqrt() + 1e-8
+        return g_raw / s[nid], h_norm
 
     # g: centre per node
     g_sum = torch.zeros(K, device=dev, dtype=torch.float32).scatter_add_(0, nid, g_raw)

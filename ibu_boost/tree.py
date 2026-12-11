@@ -27,6 +27,7 @@ from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
 from .screening_split import (
     ScreeningParams,
     build_all_histograms_numpy,
+    normalize_gh_numpy,
     screening_split_numpy,
 )
 
@@ -209,14 +210,7 @@ class ScreeningTree:
         def g_fn(idx: np.ndarray):
             # CPU normalisation — only used in CPU mode (_bfs_core skips this
             # in CUDA mode and lets _screen_batch normalise on GPU instead).
-            g_n = g[idx]
-            g_centred = g_n - g_n.mean()
-            g_std = float(np.std(g_centred)) + 1e-8
-            g_norm = (g_centred / g_std).astype(np.float32)
-            h_n = h[idx]
-            h_mean = float(h_n.mean()) + 1e-8
-            h_norm = (h_n / h_mean).astype(np.float32)
-            return g_norm, h_norm
+            return normalize_gh_numpy(g[idx], h[idx])
 
         def leaf_fn(idx: np.ndarray, _g_centred: np.ndarray, _h: np.ndarray) -> float:
             return float(-g[idx].sum() / (h[idx].sum() + lam))
@@ -291,7 +285,9 @@ class ScreeningTree:
             if self._mode == "boosting":
                 g_raw = self._g_gpu[idx_t]       # GPU gather — no CPU g copy
                 h_raw = self._h_gpu[idx_t]
-                g_t, h_t = normalize_gh_batched_gpu(g_raw, h_raw, nid_t, K)
+                from . import screening_split as _ss
+                g_t, h_t = normalize_gh_batched_gpu(
+                    g_raw, h_raw, nid_t, K, weighted=(_ss.GRAD_NORMALIZATION == "weighted"))
             else:  # standalone
                 y_raw = self._y_gpu[idx_t]
                 g_t, h_t = normalize_y_batched_gpu(y_raw, nid_t, K, std_normalize=False)
