@@ -80,6 +80,13 @@ class ScreeningBooster:
     ``thresholds_``, per-round picks in ``best_thresholds_``. Validation
     data: ``eval_set`` passed to fit(), else a random ``validation_fraction``
     of the training data.
+
+    Early stopping
+    --------------
+    With ``early_stopping_rounds=k`` and an ``eval_set`` (or params="auto"),
+    training stops once the validation loss has not improved for k rounds
+    and the ensemble is truncated to the best round (``best_iteration_``,
+    0-based; ``eval_loss_`` holds the per-round validation loss).
     """
 
     # 1e4 ~ "reject everything" (collapses a tree to its root on any data size
@@ -101,6 +108,10 @@ class ScreeningBooster:
         validation_fraction: float = 0.2,
         random_state: int = 0,
         auto_window: int = 10,
+        early_stopping_rounds: Optional[int] = None,
+        growth: Literal["depthwise", "leafwise"] = "depthwise",
+        max_leaves: int = 31,
+        shrinkage: float = 0.0,
     ):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
@@ -130,6 +141,12 @@ class ScreeningBooster:
         self.auto_grid = tuple(auto_grid) if auto_grid is not None else self.AUTO_GRID
         self.validation_fraction = validation_fraction
         self.auto_window = auto_window
+        self.early_stopping_rounds = early_stopping_rounds
+        self.growth = growth
+        self.max_leaves = max_leaves
+        self.shrinkage = shrinkage
+        if growth == "leafwise" and tree_type != "non_oblivious":
+            raise ValueError("growth='leafwise' requires tree_type='non_oblivious'")
         self.random_state = random_state
         self.thresholds_: list[float] = []
         self.eval_loss_: list[float] = []
@@ -150,15 +167,14 @@ class ScreeningBooster:
         y = np.asarray(y, dtype=np.float32)
 
         X_val = y_val = None
-        if self.auto_threshold:
-            if eval_set is not None:
-                X_val = np.asarray(eval_set[0], dtype=np.float64)
-                y_val = np.asarray(eval_set[1], dtype=np.float32)
-            else:
-                perm = np.random.default_rng(self.random_state).permutation(len(X))
-                n_val = max(1, int(round(self.validation_fraction * len(X))))
-                vi, ti = perm[:n_val], perm[n_val:]
-                X_val, y_val, X, y = X[vi], y[vi], X[ti], y[ti]
+        if eval_set is not None:
+            X_val = np.asarray(eval_set[0], dtype=np.float64)
+            y_val = np.asarray(eval_set[1], dtype=np.float32)
+        elif self.auto_threshold:
+            perm = np.random.default_rng(self.random_state).permutation(len(X))
+            n_val = max(1, int(round(self.validation_fraction * len(X))))
+            vi, ti = perm[:n_val], perm[n_val:]
+            X_val, y_val, X, y = X[vi], y[vi], X[ti], y[ti]
 
         if self.objective == "regression":
             self.base_score_ = float(np.mean(y))
@@ -185,9 +201,12 @@ class ScreeningBooster:
         self.round_diagnostics_ = []
         self.thresholds_ = []
         self.eval_loss_ = []
-        if self.auto_threshold:
+        if X_val is not None:
             val_pred = np.full(len(y_val), self.base_score_, dtype=np.float32)
+        if self.auto_threshold:
             self.best_thresholds_ = []
+        es = self.early_stopping_rounds if X_val is not None else None
+        best_loss, self.best_iteration_ = np.inf, None
 
         # CUDA + non-oblivious: predictions, gradients and row routing stay on
         # the GPU for the whole fit (no per-round host round trip).
@@ -221,6 +240,9 @@ class ScreeningBooster:
 
             if self.auto_threshold:
                 val_pred = self._choose_and_prune(tree, X_val, y_val, val_pred)
+            elif X_val is not None:
+                val_pred = (val_pred + self.learning_rate * tree.predict(X_val)).astype(np.float32)
+                self.eval_loss_.append(self._loss(y_val, val_pred))
 
             self.trees_.append(tree)
             self.round_diagnostics_.append(tree.diagnostics)
@@ -231,6 +253,18 @@ class ScreeningBooster:
             else:
                 y_pred = y_pred + self.learning_rate * tree.train_predictions(len(y))
             tree.release_train_state()
+
+            if es is not None:
+                it = len(self.trees_) - 1
+                if self.eval_loss_[-1] < best_loss - 1e-12:
+                    best_loss, self.best_iteration_ = self.eval_loss_[-1], it
+                elif it - self.best_iteration_ >= es:
+                    break
+
+        if es is not None and self.best_iteration_ is not None:
+            keep = self.best_iteration_ + 1
+            self.trees_ = self.trees_[:keep]
+            self.round_diagnostics_ = self.round_diagnostics_[:keep]
 
         return self
 
@@ -290,6 +324,9 @@ class ScreeningBooster:
                 num_bins=self.num_bins,
                 params=self.params,
                 device=self.device,
+                growth=self.growth,
+                max_leaves=self.max_leaves,
+                shrinkage=self.shrinkage,
             )
         elif self.tree_type == "oblivious":
             return ObliviousTree(
