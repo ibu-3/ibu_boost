@@ -16,6 +16,8 @@ max_depth=6, min_samples_leaf=20, lambda=1, 255 bins.
   SBT  tuned      t chosen on val from T_GRID (9 values incl. 0)
   SBT  chi2 tuned gain_mode="chi2": threshold c on the raw standardised gain
                   (n-aware), chosen on val from C_GRID (9 values incl. 0)
+  SBT  auto       params="auto": c re-chosen every round on the same val set
+                  by pruning (learned threshold; same data budget as tuned)
   LGBM mg=0       min_gain_to_split = 0
   LGBM tuned      min_gain_to_split chosen on val from 9 values incl. 0,
                   scaled by N_train * var(y) (regression) or N_train (binary)
@@ -112,11 +114,11 @@ def _score(task, y, pred):
     return {"loss": float(log_loss(y, p)), "auc": float(roc_auc_score(y, p))}
 
 
-def fit_sbt(task, params, Xtr, ytr):
+def fit_sbt(task, params, Xtr, ytr, eval_set=None):
     m = ScreeningBooster(n_estimators=N_EST, learning_rate=LR, max_depth=DEPTH,
                          min_samples_leaf=MIN_LEAF, params=params,
                          tree_type="non_oblivious", objective=task)
-    m.fit(Xtr, ytr)
+    m.fit(Xtr, ytr, eval_set=eval_set)
     predict = m.predict_proba if task == "binary" else m.predict
     leaves = float(np.mean([t.n_leaves for t in m.trees_]))
     return predict, leaves
@@ -165,6 +167,11 @@ def run_one(name, X, y, task, seed):
         chi.append({"c": c, "val": _score(task, yva, pred(Xva)),
                     "test": _score(task, yte, pred(Xte)), "leaves": leaves})
     out["chi2_tuned"] = min(chi, key=lambda r: r["val"]["loss"])
+    out["chi2_c2"] = chi[C_GRID.index(2.0)]
+
+    # --- SBT auto: threshold learned per round on the same val set ---
+    pred, leaves = fit_sbt(task, "auto", Xtr, ytr, eval_set=(Xva, yva))
+    out["sbt_auto"] = {"test": _score(task, yte, pred(Xte)), "leaves": leaves}
     out["chi2_grid"] = [{"c": r["c"], "val_loss": r["val"]["loss"],
                          "test_loss": r["test"]["loss"], "leaves": r["leaves"]} for r in chi]
 
@@ -189,11 +196,12 @@ def run_one(name, X, y, task, seed):
 
 def summarise(rows):
     names = list(dict.fromkeys(r["dataset"] for r in rows))
-    methods = ["sbt_off", "sbt_default", "sbt_tuned", "chi2_tuned", "lgbm_off", "lgbm_tuned"]
+    methods = ["sbt_off", "sbt_default", "sbt_tuned", "chi2_c2", "chi2_tuned", "sbt_auto",
+               "lgbm_off", "lgbm_tuned"]
     lines = []
-    hdr = ("| dataset | metric | SBT t=0 | SBT default | SBT frac tuned | SBT chi2 tuned | LGBM mg=0 "
-           "| LGBM tuned | Δ frac | Δ chi2 | Δ LGBM |")
-    lines += [hdr, "|" + "---|" * 11]
+    hdr = ("| dataset | metric | SBT t=0 | SBT old default | SBT frac tuned | SBT chi2 c=2 | SBT chi2 tuned "
+           "| SBT auto | LGBM mg=0 | LGBM tuned | Δ frac | Δ chi2 | Δ LGBM |")
+    lines += [hdr, "|" + "---|" * 13]
     summary = {}
     for n in names:
         rs = [r for r in rows if r["dataset"] == n]
@@ -256,7 +264,7 @@ def full_check(jobs: int):
     Xa, ya, _ = load_adult()
     data = {"california": (Xc, yc.astype(np.float32), "regression"),
             "adult": (Xa, ya, "binary")}
-    configs = [("default", DEFAULT_PARAMS)]
+    configs = [("old default", DEFAULT_PARAMS), ("auto (val 20%)", "auto")]
     configs += [(f"frac t={t:g}", params_for_threshold(t)) for t in (1e-3, 3e-3)]
     configs += [(f"chi2 c={c:g}", params_for_threshold(c, "chi2")) for c in (0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)]
 
@@ -290,7 +298,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--full-check", action="store_true")
-    ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--jobs", type=int, default=4)
     args = ap.parse_args()
     if args.full_check:
         full_check(args.jobs)

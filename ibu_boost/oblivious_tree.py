@@ -61,6 +61,7 @@ class _LevelSplit:
     bin_idx: int
     threshold: float
     default_dir: int = 0  # 0=missing→left, 1=missing→right
+    gain: float = float("nan")  # screened statistic x of this level's split
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +264,9 @@ class ObliviousTree:
 
         # nodes: list of index arrays; starts as [all_N], doubles each level.
         nodes: list[np.ndarray] = [np.arange(N, dtype=np.int32)]
+        # Leaf values of the tree truncated after d levels, for d = 0..depth
+        # (used by prune() / predict(prune_below=...)).
+        self._prefix_leaf_values = [np.array([leaf_fn(nodes[0])], dtype=np.float32)]
 
         for depth in range(self.max_depth):
             # Nodes with enough samples to participate in split search
@@ -271,7 +275,7 @@ class ObliviousTree:
             if not splittable:
                 break  # Every node is too small — stop growing
 
-            feat, bin_idx, default_dir, accepted = self._find_level_split(
+            feat, bin_idx, default_dir, accepted, gain = self._find_level_split(
                 X_binned, g_fn, splittable, B, F, depth
             )
 
@@ -279,7 +283,8 @@ class ObliviousTree:
                 break  # Screening rejected all level candidates
 
             threshold = self._binner.threshold(feat, bin_idx)
-            self._level_splits.append(_LevelSplit(depth, feat, bin_idx, threshold, default_dir))
+            self._level_splits.append(
+                _LevelSplit(depth, feat, bin_idx, threshold, default_dir, gain))
 
             # Split every node (including small ones — they're split passively)
             new_nodes: list[np.ndarray] = []
@@ -291,11 +296,11 @@ class ObliviousTree:
                 new_nodes.append(idx[~goes_right])
                 new_nodes.append(idx[goes_right])
             nodes = new_nodes
+            self._prefix_leaf_values.append(
+                np.array([leaf_fn(idx) for idx in nodes], dtype=np.float32))
 
         # Leaf values indexed by bit-path (see predict)
-        self._leaf_values = np.array(
-            [leaf_fn(idx) for idx in nodes], dtype=np.float32
-        )
+        self._leaf_values = self._prefix_leaf_values[-1]
         self._train_leaf_of = np.empty(N, dtype=np.int64)
         for leaf_i, idx in enumerate(nodes):
             self._train_leaf_of[idx] = leaf_i
@@ -380,28 +385,59 @@ class ObliviousTree:
         ))
 
         if not result["accepted_mask"][0]:
-            return -1, -1, 0, False
+            return -1, -1, 0, False, 0.0
 
         best_feat   = int(result["best_feat"][0])
         best_bin    = int(result["best_bin"][0])
         default_dir = int(result["best_default_dir"][0])
-        return best_feat, best_bin, default_dir, True
+        return best_feat, best_bin, default_dir, True, float(result["best_gain"][0])
 
     # ------------------------------------------------------------------ #
     # Predict                                                              #
     # ------------------------------------------------------------------ #
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Vectorised O(depth) prediction via bit-path leaf indexing."""
+    def _depth_for_threshold(self, threshold: float) -> int:
+        """Levels kept when screening at ``threshold``: growth stops at the
+        first level whose split gain is below it."""
+        for k, sp in enumerate(self._level_splits):
+            if sp.gain < threshold:
+                return k
+        return len(self._level_splits)
+
+    def prune(self, threshold: float) -> "ObliviousTree":
+        """Truncate at the first level with gain < threshold; equals the tree
+        grown with screening threshold ``threshold`` (same gradients)."""
+        k = self._depth_for_threshold(threshold)
+        drop = len(self._level_splits) - k
+        if drop:
+            self._level_splits = self._level_splits[:k]
+            self._prefix_leaf_values = self._prefix_leaf_values[:k + 1]
+            self._leaf_values = self._prefix_leaf_values[-1]
+            self._train_leaf_of = self._train_leaf_of >> drop   # bit-path prefix
+        return self
+
+    def make_noop(self) -> "ObliviousTree":
+        """Collapse to a single leaf with value 0 (the tree contributes nothing)."""
+        self.prune(float("inf"))
+        self._prefix_leaf_values = [np.zeros(1, dtype=np.float32)]
+        self._leaf_values = self._prefix_leaf_values[0]
+        return self
+
+    def predict(self, X: np.ndarray, prune_below: Optional[float] = None) -> np.ndarray:
+        """Vectorised O(depth) prediction via bit-path leaf indexing.
+
+        prune_below: predict as the tree truncated by prune(prune_below)."""
         assert self._binner is not None, "Call fit() or fit_gradients() first."
         X = np.asarray(X, dtype=np.float64)
+        k = len(self._level_splits) if prune_below is None else self._depth_for_threshold(prune_below)
+        values = self._prefix_leaf_values[k]
 
-        if not self._level_splits:
+        if k == 0:
             # No splits — return single leaf value for all
-            return np.full(len(X), self._leaf_values[0], dtype=np.float32)
+            return np.full(len(X), values[0], dtype=np.float32)
 
         leaf_idx = np.zeros(len(X), dtype=np.int32)
-        for split in self._level_splits:
+        for split in self._level_splits[:k]:
             col = X[:, split.feat]
             # Must mirror Binner.transform (searchsorted side="right"):
             # x == threshold lands in the bin *above* best_bin → right child.
@@ -411,7 +447,7 @@ class ObliviousTree:
                 goes_right = goes_right | missing
             leaf_idx = leaf_idx * 2 + goes_right.astype(np.int32)
 
-        return self._leaf_values[leaf_idx]
+        return values[leaf_idx]
 
     def train_predictions(self, n_samples: int) -> np.ndarray:
         """Leaf values for the training rows, from the routing done during fit."""

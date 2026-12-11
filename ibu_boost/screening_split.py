@@ -370,6 +370,8 @@ def screening_split_numpy(
     best_feat = (best_flat // B).astype(np.int32)
     best_bin = (best_flat % B).astype(np.int32)
     best_rho = rho.reshape(num_nodes, F * B)[np.arange(num_nodes), best_flat].astype(np.float32)
+    best_gain = np.maximum(
+        key.reshape(num_nodes, F * B)[np.arange(num_nodes), best_flat], 0.0).astype(np.float32)
     accepted = best_rho > 0.0
 
     # Per-node scalar: default direction at the winning (feat, bin).
@@ -386,6 +388,7 @@ def screening_split_numpy(
         "best_feat": best_feat,
         "best_bin": best_bin,
         "best_rho": best_rho,
+        "best_gain": best_gain,    # screened statistic x of the winning split
         "accepted_mask": accepted,
         "default_dir": default_dir,
         "best_default_dir": best_default_dir,
