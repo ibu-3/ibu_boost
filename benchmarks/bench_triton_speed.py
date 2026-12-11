@@ -35,7 +35,7 @@ from ibu_boost.screening_split import (
     build_histogram_numpy, build_missing_stats, screening_split_numpy
 )
 
-PARAMS = ScreeningParams(s_w=-2.0, s_r=-6.0, lam=1.0)
+PARAMS = ScreeningParams.from_threshold(2.0, gain_mode="chi2")  # = library default
 SEEDS  = [0, 1, 2]
 
 

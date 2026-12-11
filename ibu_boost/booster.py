@@ -84,12 +84,15 @@ class ScreeningBooster:
         self.objective = objective
         self.device = device
 
-        # Boosting default: s_r=-6.0 (r≈1.0025).  Standalone-tree default s_r=0.0
-        # is too strict for boosting because per-round gains — even after per-node
-        # gradient normalisation — are ~10x smaller; s_r=-6.0 keeps the auto-stop
-        # property while achieving competitive RMSE.
+        # Boosting default (v0.2.0): chi2 screening with threshold c = 2 on the
+        # standardised raw gain. The threshold scales with node size (required
+        # explained fraction ~ c / n), so one value transfers across dataset
+        # sizes: ~3% lower loss than no screening on small noisy data and
+        # neutral on full California / Adult. The previous default (fraction
+        # threshold t≈3.4e-4) was a no-op on small data and rejected useful
+        # splits on large data. See benchmarks/REPORT_screening_value.md.
         if params is None:
-            params = ScreeningParams(s_w=-2.0, s_r=-6.0, lam=1.0)
+            params = ScreeningParams.from_threshold(2.0, gain_mode="chi2", lam=1.0)
         self.params = params
 
         self.trees_: list = []

@@ -33,7 +33,7 @@ N_EST = 100
 MAX_DEPTH = 6
 LR = 0.1
 LAM = 1.0
-SBT_PARAMS = ScreeningParams(s_w=-2.0, s_r=-6.0, lam=LAM)
+SBT_PARAMS = None  # library default (chi2 screening, c=2)
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +211,7 @@ def main():
         "config": {
             "n_estimators": N_EST, "max_depth": MAX_DEPTH,
             "learning_rate": LR, "lam": LAM,
-            "sbt_params": {"s_w": -2.0, "s_r": -6.0},
+            "sbt_params": "library default (chi2, c=2)",
             "seeds": SEEDS,
         },
         "results": all_stats,

@@ -134,13 +134,14 @@ def _screening_split_kernel(
     HC_ptr,               # [num_nodes, F, B_ACT] f32 — sample counts per bin
     CM_ptr,               # [num_nodes, F] f32 — missing counts
     min_child,            # f32 — min samples per child (0 disables)
-    s_w: tl.constexpr,
-    s_r: tl.constexpr,
+    s_w,                  # runtime scalars (not constexpr: avoids a JIT
+    log_r,                #  recompile for every threshold in a grid search)
     lam,
     eps,
     F:      tl.constexpr,
     B_ACT:  tl.constexpr,   # actual number of bins (may not be a power of 2)
     B_POW2: tl.constexpr,   # next power of 2 >= B_ACT, used for tl.arange / tl.cumsum
+    NORMALIZE: tl.constexpr,  # True: gain_mode="fraction" (divide by H_total)
 ):
     nid = tl.program_id(0)
     fid = tl.program_id(1)
@@ -186,15 +187,17 @@ def _screening_split_kernel(
     dir_right = gain_B > gain_A  # True → miss goes right at this split
 
     # Normalise by node size → N-invariant, O(1) scale
-    norm = raw / tl.maximum(H_total, 1.0)
+    if NORMALIZE:
+        norm = raw / tl.maximum(H_total, 1.0)
+    else:
+        norm = raw
     norm = tl.maximum(norm, 0.0)
 
     tau = tl.exp(s_w) + eps
-    r   = tl.exp(s_r) + 1.0
     # (1 - s) = exp(-norm/tau) computed directly — forming s first and then
     # 1 - s cancels catastrophically in float32 once norm/tau > ~17.
-    one_minus_s = tl.exp(-norm / tau)
-    rho = tl.maximum(1.0 - r * one_minus_s, 0.0)
+    q   = tl.exp(tl.minimum(log_r - norm / tau, 50.0))   # r * (1 - s), log-space
+    rho = tl.maximum(1.0 - q, 0.0)
     rho = rho * rho
 
     # Zero out: last actual bin (no right child) + padding bins
@@ -325,9 +328,10 @@ def screening_split_triton(
         G_miss.contiguous(), H_miss.contiguous(),
         best_rho_per_feat, best_bin_per_feat, best_dir_per_feat, best_norm_per_feat,
         hist_C.contiguous(), C_miss.contiguous(), float(min_child),
-        float(params.s_w), float(params.s_r),
+        float(params.s_w), params.log_r(),
         float(params.lam), float(params.eps),
         F=F, B_ACT=B, B_POW2=B_POW2,
+        NORMALIZE=(params.gain_mode == "fraction"),
     )
 
     # Host-side reduction: argmax over feature axis (F values per node — trivial)

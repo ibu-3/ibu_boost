@@ -9,9 +9,9 @@ NumPy reference implementation plus Triton GPU kernels, with end-to-end
 numerical consistency tests.
 
 **This is a research prototype**, not a drop-in replacement for LightGBM or
-XGBoost. On the datasets tested so far it is within ~0.4pp AUC of LightGBM
-on binary classification (on par with XGBoost) and ~2.6% RMSE behind on
-regression (see [Benchmarks](#benchmarks) below). What it offers is a different way of asking the split-selection
+XGBoost. On the datasets tested so far it matches LightGBM within noise
+(California RMSE 0.4715 vs 0.4711, Adult AUC 0.9279 vs 0.9281; see
+[Benchmarks](#benchmarks) below). What it offers is a different way of asking the split-selection
 question: instead of picking the relatively best candidate, each candidate
 is scored by an absolute relevance value, and a node where all candidates
 fall below threshold becomes a leaf — no `min_gain_to_split` heuristic.
@@ -100,11 +100,11 @@ Non-oblivious tree, NumPy backend:
 
 | Model | RMSE | Train time |
 |-------|------|------------|
-| **ScreeningBooster** | 0.4832 ± 0.0044 | 13.2 s |
+| **ScreeningBooster** | 0.4715 ± 0.0053 | 19.9 s |
 | LightGBM 4.x | 0.4711 ± 0.0042 | 0.8 s |
 | XGBoost 2.x | 0.4713 ± 0.0047 | 0.2 s |
 
-SBT is within **~2.6% RMSE** of LightGBM. The training-time gap (~20×
+SBT matches LightGBM within seed noise. The training-time gap (~20×
 slower) is mostly because SBT is pure NumPy/Python while LightGBM and
 XGBoost are C++; see GPU section below.
 
@@ -112,8 +112,8 @@ XGBoost are C++; see GPU section below.
 
 | Model | AUC-ROC | Accuracy | accept_rate |
 |-------|---------|----------|-------------|
-| **SBT non-oblivious** | 0.9249 ± 0.0010 | 0.870 | 4.7% |
-| **SBT oblivious** | 0.9177 ± 0.0012 | 0.863 | 5.4% |
+| **SBT non-oblivious** | 0.9279 ± 0.0007 | 0.874 | 11.6% |
+| **SBT oblivious** | 0.9216 ± 0.0008 | 0.867 | 13.5% |
 | LightGBM | 0.9281 ± 0.0007 | 0.874 | — |
 | XGBoost | 0.9251 ± 0.0009 | 0.872 | — |
 
@@ -121,8 +121,8 @@ XGBoost are C++; see GPU section below.
 
 | Model | AUC-ROC | Accuracy |
 |-------|---------|----------|
-| **SBT non-oblivious** | 0.8688 ± 0.0207 | 0.835 |
-| **SBT oblivious** | 0.8718 ± 0.0179 | 0.818 |
+| **SBT non-oblivious** | 0.8765 ± 0.0198 | 0.823 |
+| **SBT oblivious** | 0.8732 ± 0.0141 | 0.814 |
 | LightGBM | 0.8689 ± 0.0183 | 0.824 |
 | XGBoost | 0.8704 ± 0.0183 | 0.810 |
 
@@ -136,8 +136,8 @@ Warm Triton cache (first run adds ~1.5 s of JIT compilation); torch 2.11 + trito
 
 | Backend | RMSE | Train time | Speedup |
 |---------|------|------------|---------|
-| NumPy (CPU) | 0.5272 ± 0.0048 | 2.62 s | 1× |
-| **Triton (RTX 4060 Ti)** | **0.5272 ± 0.0048** | **1.67 s** | **1.57×** |
+| NumPy (CPU) | 0.5238 ± 0.0042 | 2.83 s | 1× |
+| **Triton (RTX 4060 Ti)** | **0.5238 ± 0.0042** | **1.70 s** | **1.67×** |
 
 RMSE is numerically identical across backends (atol < 1e-3, enforced by
 `tests/test_triton_consistency.py`).
@@ -149,11 +149,11 @@ N=65536, F=8, B=255, 10% missing:
 
 | Backend | Time / call | Speedup |
 |---------|-------------|---------|
-| NumPy (CPU) | 17.6 ms | 1× |
-| **Triton (RTX 4060 Ti)** | 0.58 ms | **30×** |
+| NumPy (CPU) | 16.1 ms | 1× |
+| **Triton (RTX 4060 Ti)** | 0.59 ms | **27×** |
 
-The kernel-level speedup (30×; 51× was measured with older torch/Triton)
-is much larger than the end-to-end speedup (1.57×; the CPU path got ~3×
+The kernel-level speedup (27×; 51× was measured with older torch/Triton)
+is much larger than the end-to-end speedup (1.67×; the CPU path got ~3×
 faster in v0.1.2 via `np.bincount` histograms) because Python-side overhead — sample routing, leaf
 value computation, tensor slicing — still runs on CPU. See
 [`REPORT_M6.md`](benchmarks/REPORT_M6.md) for the full breakdown.
@@ -230,6 +230,29 @@ California RMSE 0.4894 → 0.4832. Titanic AUC dropped 0.8807 → 0.8688: the
 earlier value most likely benefited from the accidental shallow trees acting
 as regularisation on 1.3k rows.
 
+## n-aware (χ²) screening threshold (v0.2.0)
+
+The original design thresholds the *fraction* of the node's (standardised)
+gradient variance a split explains, which is N-invariant by construction —
+but the fraction needed to beat noise shrinks as ~1/n_node, so a fixed
+fraction is too strict on large nodes. `gain_mode="chi2"` thresholds the
+raw standardised gain instead (≈ χ²₁ under the null), so the required
+fraction becomes c/n_node. `ScreeningBooster` now defaults to
+`ScreeningParams.from_threshold(2.0, gain_mode="chi2")`.
+
+| | California RMSE | Adult AUC |
+|---|---|---|
+| old default (fraction, t≈3.4e-4) | 0.4832 | 0.9249 |
+| chi2 c=0 (no screening) | 0.4723 | 0.9279 |
+| **chi2 c=2 (new default)** | **0.4715** | **0.9279** |
+
+Most of the gain on full data comes from dropping the old fraction
+threshold, which rejected useful splits on large nodes. On 8 small/noisy
+datasets, a fixed c=2 lowers test loss by ~3% on average vs. no screening
+(worst case +2.7%), and the same c is best on the full datasets — one
+default transfers across dataset sizes. Details:
+[`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md) (Japanese).
+
 ## Key features
 
 - **Absolute split rejection**: `max(ρ) == 0` → node becomes a leaf
@@ -266,7 +289,7 @@ ScreeningBooster(
     max_depth       = 6,
     min_samples_leaf = 20,
     num_bins        = 255,          # quantile bins per feature
-    params          = ScreeningParams(s_w=-2.0, s_r=-6.0, lam=1.0),
+    params          = ScreeningParams.from_threshold(2.0, gain_mode="chi2"),  # default
     tree_type       = "oblivious",  # or "non_oblivious"
     objective       = "regression", # or "binary"
     device          = "cpu",        # or "cuda"
@@ -277,20 +300,11 @@ ScreeningBooster(
 
 These are unresolved and are the natural next directions.
 
-1. **Does screening add anything over plain argmax-gain?** With the
-   v0.1.1/v0.1.2 fixes SBT is within ~0.3pp AUC of LightGBM on Adult and
-   ~2.6% RMSE on California Housing. Screening is mathematically equivalent
-   to "take the max-gain split; reject the node if its normalised gain is
-   below `t = τ·ln(r)`" — `(s_w, s_r)` act only through `t`
-   (`tests/test_screening_threshold.py`). Because gradients are standardised
-   per node, `t` is a floor on the *fraction of the node's gradient variance
-   explained*, unlike LightGBM's absolute `min_gain_to_split`. The boosting
-   default `s_r=−6` gives `t≈3.4e-4`, close to a no-op. Findings
-   ([`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md), Japanese):
-   - On small, noisy data, a tuned t helps about as much as a tuned `min_gain_to_split`.
-   - A fixed t hurts on large data, because the explained fraction needed
-     for significance shrinks as ~1/n_node.
-   - Next: an n-aware threshold (standardised raw_gain > c, i.e. a χ²-style test).
+1. **Does screening add anything over plain argmax-gain?** Partly answered
+   in v0.2.0: on small, noisy data the χ² threshold regularises about as
+   well as a tuned `min_gain_to_split`, with one default that transfers
+   across dataset sizes. There is no evidence yet that it improves accuracy
+   on large data.
 
 2. **Behaviour on larger / harder tabular benchmarks.** All current
    experiments are on small-to-medium datasets — California Housing
@@ -301,10 +315,10 @@ These are unresolved and are the natural next directions.
 
 3. **Learnable `(s_w, s_r)`.** The closed-form gradients
    `∂ρ/∂s_w` and `∂ρ/∂s_r` are already implemented in
-   `screening_split.py` as "Phase 3 groundwork" but currently unused.
-   Connecting them to a differentiable surrogate loss so that
-   `(s_w, s_r)` update during training — rather than being grid-
-   searched — is the next experiment.
+   `screening_split.py` (the sign of `∂ρ/∂s_w` was fixed in v0.2.0 and
+   both are now checked against finite differences) but unused. Since
+   `(s_w, s_r)` only act through the threshold t, learning them reduces to
+   learning a single scalar (c in χ² mode).
 
 Contributions, criticism, and counter-experiments are all welcome.
 
@@ -322,6 +336,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | M7: Batched multi-node GPU dispatch + full GPU pipeline (3.15× E2E) | ✅ |
 | v0.1.1: Fix predict routing + low-cardinality binning (Adult AUC 0.78 → 0.92) | ✅ |
 | v0.1.2: Candidate-level min_samples_leaf, gain-based selection, bincount histograms | ✅ |
+| v0.2.0: n-aware χ² screening threshold as default (California RMSE 0.4832 → 0.4715) | ✅ |
 | Phase 2: Learnable `(s_w, s_r)` via differentiable surrogate | 🔜 |
 
 ## License
