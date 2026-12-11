@@ -100,11 +100,11 @@ Non-oblivious tree, NumPy backend:
 
 | Model | RMSE | Train time |
 |-------|------|------------|
-| **ScreeningBooster** | 0.4715 ± 0.0053 | 19.9 s |
+| **ScreeningBooster** | 0.4715 ± 0.0053 | 3.3 s |
 | LightGBM 4.x | 0.4711 ± 0.0042 | 0.8 s |
 | XGBoost 2.x | 0.4713 ± 0.0047 | 0.2 s |
 
-SBT matches LightGBM within seed noise. The training-time gap (~20×
+SBT matches LightGBM within seed noise. The training-time gap (~8×
 slower) is mostly because SBT is pure NumPy/Python while LightGBM and
 XGBoost are C++; see GPU section below.
 
@@ -136,8 +136,8 @@ Warm Triton cache (first run adds ~1.5 s of JIT compilation); torch 2.11 + trito
 
 | Backend | RMSE | Train time | Speedup |
 |---------|------|------------|---------|
-| NumPy (CPU) | 0.5238 ± 0.0042 | 2.83 s | 1× |
-| **Triton (RTX 4060 Ti)** | **0.5238 ± 0.0042** | **1.70 s** | **1.67×** |
+| NumPy (CPU) | 0.5238 ± 0.0042 | 2.41 s | 1× |
+| **Triton (RTX 4060 Ti)** | **0.5238 ± 0.0042** | **1.64 s** | **1.47×** |
 
 RMSE is numerically identical across backends (atol < 1e-3, enforced by
 `tests/test_triton_consistency.py`).
@@ -149,11 +149,11 @@ N=65536, F=8, B=255, 10% missing:
 
 | Backend | Time / call | Speedup |
 |---------|-------------|---------|
-| NumPy (CPU) | 16.1 ms | 1× |
-| **Triton (RTX 4060 Ti)** | 0.59 ms | **27×** |
+| NumPy (CPU) | 17.9 ms | 1× |
+| **Triton (RTX 4060 Ti)** | 0.38 ms | **47×** |
 
-The kernel-level speedup (27×; 51× was measured with older torch/Triton)
-is much larger than the end-to-end speedup (1.67×; the CPU path got ~3×
+The kernel-level speedup (47×; 51× was measured with older torch/Triton)
+is much larger than the end-to-end speedup (1.47×; the CPU path got ~3×
 faster in v0.1.2 via `np.bincount` histograms) because Python-side overhead — sample routing, leaf
 value computation, tensor slicing — still runs on CPU. See
 [`REPORT_M6.md`](benchmarks/REPORT_M6.md) for the full breakdown.
@@ -337,6 +337,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.1.1: Fix predict routing + low-cardinality binning (Adult AUC 0.78 → 0.92) | ✅ |
 | v0.1.2: Candidate-level min_samples_leaf, gain-based selection, bincount histograms | ✅ |
 | v0.2.0: n-aware χ² screening threshold as default (California RMSE 0.4832 → 0.4715) | ✅ |
+| v0.2.1: Training 5–6× faster (no per-round re-traversal, vectorised predict, batched histograms) | ✅ |
 | Phase 2: Learnable `(s_w, s_r)` via differentiable surrogate | 🔜 |
 
 ## License

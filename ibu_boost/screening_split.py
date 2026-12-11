@@ -156,6 +156,51 @@ def build_missing_stats(
     return G_miss, H_miss
 
 
+def build_all_histograms_numpy(
+    X_binned: np.ndarray,   # [N, F] int — MISSING_BIN=-1 for NaN
+    g: np.ndarray,          # [N] float32
+    h: np.ndarray,          # [N] float32
+    node_id: np.ndarray,    # [N] int
+    num_nodes: int,
+    num_bins: int,
+    with_counts: bool = True,
+):
+    """Gradient / hessian / count histograms plus missing stats in one pass
+    (shared flat index; one np.bincount per quantity).
+
+    Returns hist_G, hist_H, hist_C  [num_nodes, F, B] and G_miss, H_miss,
+    C_miss [num_nodes, F], all float32 (hist_C / C_miss are None when
+    with_counts=False).
+    """
+    N, F = X_binned.shape
+    nf = node_id.astype(np.int64)[:, None] * F + np.arange(F)          # [N, F]
+    valid = X_binned >= 0
+    all_valid = bool(valid.all())
+    gw = np.broadcast_to(g[:, None], (N, F))
+    hw = np.broadcast_to(h[:, None], (N, F))
+    if all_valid:   # fast path: no boolean masking
+        flat = (nf * num_bins + X_binned).ravel()
+        gv, hv = gw.ravel(), hw.ravel()
+    else:
+        flat = (nf * num_bins + X_binned)[valid]
+        gv, hv = gw[valid], hw[valid]
+    size, msize = num_nodes * F * num_bins, num_nodes * F
+    shape, mshape = (num_nodes, F, num_bins), (num_nodes, F)
+    hist_G = np.bincount(flat, weights=gv, minlength=size).reshape(shape)
+    hist_H = np.bincount(flat, weights=hv, minlength=size).reshape(shape)
+    hist_C = np.bincount(flat, minlength=size).reshape(shape) if with_counts else None
+    if all_valid:
+        G_miss = np.zeros(mshape); H_miss = np.zeros(mshape); C_miss = np.zeros(mshape) if with_counts else None
+    else:
+        miss = ~valid
+        mflat = nf[miss]
+        G_miss = np.bincount(mflat, weights=gw[miss], minlength=msize).reshape(mshape)
+        H_miss = np.bincount(mflat, weights=hw[miss], minlength=msize).reshape(mshape)
+        C_miss = np.bincount(mflat, minlength=msize).reshape(mshape) if with_counts else None
+    f32 = lambda a: None if a is None else a.astype(np.float32)
+    return (f32(hist_G), f32(hist_H), f32(hist_C), f32(G_miss), f32(H_miss), f32(C_miss))
+
+
 def build_count_histogram_numpy(
     X_binned: np.ndarray,   # [N, F] int — MISSING_BIN=-1 for NaN
     node_id: np.ndarray,    # [N] int32

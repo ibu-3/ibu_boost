@@ -26,9 +26,7 @@ from .binning import Binner
 from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
 from .screening_split import (
     ScreeningParams,
-    build_count_histogram_numpy,
-    build_histogram_numpy,
-    build_missing_stats,
+    build_all_histograms_numpy,
     screening_split_numpy,
 )
 
@@ -306,26 +304,29 @@ class ScreeningTree:
                                             hist_C=hC, C_miss=Cm,
                                             min_child=self.min_samples_leaf)
 
-            return [{
-                "best_feat":        out["best_feat"][i:i+1].cpu().numpy(),
-                "best_bin":         out["best_bin"][i:i+1].cpu().numpy(),
-                "best_rho":         out["best_rho"][i:i+1].cpu().numpy(),
-                "accepted_mask":    out["accepted_mask"][i:i+1].cpu().numpy(),
-                "best_default_dir": out["best_default_dir"][i:i+1].cpu().numpy(),
-            } for i in range(K)]
+            # One device->host transfer for the whole batch.
+            keys = ("best_feat", "best_bin", "best_rho", "accepted_mask", "best_default_dir")
+            out = {k: out[k].cpu().numpy() for k in keys}
         else:
-            results = []
-            for idx, g_n, h_n in batch_items:
-                X_node = X_binned[idx]
-                nid = np.zeros(len(g_n), dtype=np.int32)
-                hG, hH = build_histogram_numpy(X_node, g_n, h_n, nid, 1, num_bins)
-                Gm, Hm = build_missing_stats(X_node, g_n, h_n, nid, 1)
-                hC, Cm = build_count_histogram_numpy(X_node, nid, 1, num_bins)
-                results.append(screening_split_numpy(
-                    hG, hH, self.params, Gm, Hm,
-                    hist_C=hC, C_miss=Cm, min_child=self.min_samples_leaf,
-                ))
-            return results
+            # Whole batch in one histogram pass (node index = position in batch).
+            all_idx = np.concatenate([it[0] for it in batch_items])
+            all_nid = np.concatenate([
+                np.full(len(it[0]), i, dtype=np.int64) for i, it in enumerate(batch_items)
+            ])
+            g_all = np.concatenate([it[1] for it in batch_items])
+            h_all = np.concatenate([it[2] for it in batch_items])
+            hG, hH, hC, Gm, Hm, Cm = build_all_histograms_numpy(
+                X_binned[all_idx], g_all, h_all, all_nid, K, num_bins)
+            out = screening_split_numpy(
+                hG, hH, self.params, Gm, Hm,
+                hist_C=hC, C_miss=Cm, min_child=self.min_samples_leaf,
+            )
+        keys = ("best_feat", "best_bin", "best_rho", "accepted_mask", "best_default_dir")
+        results = [{k: out[k][i:i + 1] for k in keys} for i in range(K)]
+        if "rho" in out:  # CPU path: keep full rho for accept-rate diagnostics
+            for i, r in enumerate(results):
+                r["rho"] = out["rho"][i]
+        return results
 
     # ------------------------------------------------------------------ #
     # BFS core — batched across the whole queue frontier                   #
@@ -343,6 +344,7 @@ class ScreeningTree:
         cuda = self._device == "cuda"
 
         self._nodes = []
+        self._arrays = None
         self._diagnostics = ScreeningDiagnostics()
 
         root = _Node(node_id=0, depth=0, sample_idx=np.arange(N, dtype=np.int32))
@@ -440,27 +442,51 @@ class ScreeningTree:
     # Predict                                                              #
     # ------------------------------------------------------------------ #
 
+    def _node_arrays(self):
+        """Flatten the node list into arrays indexed by node_id (cached)."""
+        if getattr(self, "_arrays", None) is None:
+            n = max(nd.node_id for nd in self._nodes) + 1
+            feat = np.zeros(n, np.int64); thr = np.zeros(n, np.float64)
+            left = np.zeros(n, np.int64); right = np.zeros(n, np.int64)
+            ddir = np.zeros(n, bool); leaf = np.ones(n, bool); val = np.zeros(n, np.float32)
+            for nd in self._nodes:
+                i = nd.node_id
+                leaf[i] = nd.is_leaf; val[i] = nd.leaf_value
+                if not nd.is_leaf:
+                    feat[i] = nd.split_feature; thr[i] = nd.split_threshold
+                    left[i] = nd.left_child; right[i] = nd.right_child
+                    ddir[i] = nd.default_dir == 1
+            self._arrays = (feat, thr, left, right, ddir, leaf, val)
+        return self._arrays
+
     def predict(self, X: np.ndarray) -> np.ndarray:
+        """Vectorised traversal: one pass per depth level over all rows."""
         assert self._binner is not None, "Call fit() or fit_gradients() first."
         X = np.asarray(X, dtype=np.float64)
-        node_map = {n.node_id: n for n in self._nodes}
-        root = node_map[0]
-        preds = np.empty(len(X), dtype=np.float32)
-        for i in range(len(X)):
-            node = root
-            while not node.is_leaf:
-                x_val = X[i, node.split_feature]
-                # Must mirror Binner.transform (searchsorted side="right"):
-                # x == threshold lands in the bin above split_bin → right child.
-                if not np.isfinite(x_val):  # Binner treats NaN/±Inf as missing
-                    child_id = node.right_child if node.default_dir == 1 else node.left_child
-                elif x_val < node.split_threshold:
-                    child_id = node.left_child
-                else:
-                    child_id = node.right_child
-                node = node_map[child_id]
-            preds[i] = node.leaf_value
-        return preds
+        feat, thr, left, right, ddir, leaf, val = self._node_arrays()
+        node = np.zeros(len(X), dtype=np.int64)
+        rows = np.arange(len(X))
+        active = ~leaf[node]
+        while active.any():
+            r, nd = rows[active], node[active]
+            x = X[r, feat[nd]]
+            # Must mirror Binner.transform (searchsorted side="right"):
+            # x == threshold lands in the bin above split_bin → right child.
+            # Binner treats NaN/±Inf as missing → default direction.
+            missing = ~np.isfinite(x)
+            go_right = np.where(missing, ddir[nd], x >= thr[nd])
+            node[active] = np.where(go_right, right[nd], left[nd])
+            active = ~leaf[node]
+        return val[node]
+
+    def train_predictions(self, n_samples: int) -> np.ndarray:
+        """Leaf values for the training rows, from the routing done during fit
+        (no re-traversal; identical to predict(X_train) by construction)."""
+        out = np.empty(n_samples, dtype=np.float32)
+        for nd in self._nodes:
+            if nd.is_leaf:
+                out[nd.sample_idx] = nd.leaf_value
+        return out
 
     # ------------------------------------------------------------------ #
     # Properties                                                           #
