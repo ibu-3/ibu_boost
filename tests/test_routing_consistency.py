@@ -79,3 +79,14 @@ def test_boosting_reduces_train_loss_on_discrete_features(tree_type):
     mse0 = float(np.mean((y - y.mean()) ** 2))
     mse = float(np.mean((y - m.predict(X)) ** 2))
     assert mse < 0.5 * mse0
+
+
+@pytest.mark.parametrize("tree_type", ["non_oblivious", "oblivious"])
+@pytest.mark.parametrize("with_missing", [False, True])
+def test_train_predictions_match_predict(tree_type, with_missing):
+    """Booster.fit uses train_predictions() instead of predict(X_train);
+    both must agree exactly."""
+    X, y = _discrete_data(with_missing=with_missing)
+    m = ScreeningBooster(n_estimators=5, max_depth=5, tree_type=tree_type).fit(X, y)
+    for tree in m.trees_:
+        np.testing.assert_array_equal(tree.train_predictions(len(X)), tree.predict(X))

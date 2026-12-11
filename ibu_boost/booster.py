@@ -154,7 +154,9 @@ class ScreeningBooster:
 
             self.trees_.append(tree)
             self.round_diagnostics_.append(tree.diagnostics)
-            y_pred = y_pred + self.learning_rate * tree.predict(X)
+            # Training-set predictions come from the routing done during fit
+            # (no per-round re-traversal of X).
+            y_pred = y_pred + self.learning_rate * tree.train_predictions(len(y))
 
         return self
 

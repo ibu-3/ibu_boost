@@ -74,8 +74,8 @@ LightGBM / XGBoost とほぼ同じ精度です（Titanic の差は seed 間の�
 
 | | CPU（NumPy） | GPU（Triton） | 倍率 |
 |---|---|---|---|
-| 学習全体 | 2.83 s | 1.70 s | 1.67× |
-| カーネル単体（N=65536, F=8） | 16.1 ms | 0.59 ms | 27× |
+| 学習全体 | 2.41 s | 1.64 s | 1.47× |
+| カーネル単体（N=65536, F=8） | 17.9 ms | 0.38 ms | 47× |
 
 CPU と GPU の予測結果は一致します（`tests/test_triton_consistency.py` で確認）。
 学習全体の倍率がカーネル単体より小さいのは、サンプルの振り分けや葉の値の計算が
@@ -120,6 +120,11 @@ CPU と GPU の予測結果は一致します（`tests/test_triton_consistency.p
   Adult の AUC は 0.9249 → **0.9279** になりました。ただしこの改善の大部分は、旧既定の閾値を
   やめたことによるものです。chi2 の閾値自体は、小さくノイズの多いデータで約3%効きます。
   詳細は [`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md) にあります。
+- **v0.2.1: 学習の高速化。** 学習時間の約8割が、ブースティングの各ラウンドで学習データを
+  1件ずつ Python のループで木に通す `predict` でした。学習中は木を作るときの振り分け結果を
+  そのまま使い、`predict` もベクトル化しました。あわせてヒストグラムをバッチ単位でまとめて作り、
+  GPU からの結果転送も1回にまとめました。California は 19.9秒 → **3.3秒**、Adult は 51秒 → **9.6秒**
+  （CPU、通常の木）になり、精度は変わりません。
 
 詳細は [`benchmarks/`](benchmarks/) 内の各 REPORT と [English README](README.en.md) を参照してください。
 

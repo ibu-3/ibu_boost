@@ -32,6 +32,7 @@ from .screening_split import (
     build_histogram_numpy,
     build_missing_stats,
     screening_split_numpy,
+    build_all_histograms_numpy,
 )
 
 _TRITON_AVAILABLE: bool | None = None
@@ -295,6 +296,9 @@ class ObliviousTree:
         self._leaf_values = np.array(
             [leaf_fn(idx) for idx in nodes], dtype=np.float32
         )
+        self._train_leaf_of = np.empty(N, dtype=np.int64)
+        for leaf_i, idx in enumerate(nodes):
+            self._train_leaf_of[idx] = leaf_i
 
     def _find_level_split(
         self,
@@ -349,17 +353,15 @@ class ObliviousTree:
             result = {k: (v.cpu().numpy() if hasattr(v, "cpu") else v)
                       for k, v in out.items()}
         else:
-            agg_G  = np.zeros((1, F, num_bins), dtype=np.float32)
-            agg_H  = np.zeros((1, F, num_bins), dtype=np.float32)
-            agg_Gm = np.zeros((1, F), dtype=np.float32)
-            agg_Hm = np.zeros((1, F), dtype=np.float32)
-            for idx in splittable:
-                g_norm, h_n = g_fn(idx)
-                nid = np.zeros(len(idx), dtype=np.int32)
-                X_node = X_binned[idx]
-                hG, hH = build_histogram_numpy(X_node, g_norm, h_n, nid, 1, num_bins)
-                Gm, Hm = build_missing_stats(X_node, g_norm, h_n, nid, num_nodes=1)
-                agg_G += hG; agg_H += hH; agg_Gm += Gm; agg_Hm += Hm
+            # Per-node normalisation, then one histogram pass with every sample
+            # assigned to node 0 — i.e. directly the level-aggregated histogram.
+            gh = [g_fn(idx) for idx in splittable]
+            all_idx = np.concatenate(splittable)
+            g_all = np.concatenate([x[0] for x in gh])
+            h_all = np.concatenate([x[1] for x in gh])
+            agg_G, agg_H, _, agg_Gm, agg_Hm, _ = build_all_histograms_numpy(
+                X_binned[all_idx], g_all, h_all,
+                np.zeros(len(all_idx), dtype=np.int64), 1, num_bins, with_counts=False)
             result = screening_split_numpy(agg_G, agg_H, self.params, agg_Gm, agg_Hm)
 
         # Diagnostics — one entry per level (node_id = depth for clarity)
@@ -410,6 +412,11 @@ class ObliviousTree:
             leaf_idx = leaf_idx * 2 + goes_right.astype(np.int32)
 
         return self._leaf_values[leaf_idx]
+
+    def train_predictions(self, n_samples: int) -> np.ndarray:
+        """Leaf values for the training rows, from the routing done during fit."""
+        assert len(self._train_leaf_of) == n_samples
+        return self._leaf_values[self._train_leaf_of]
 
     # ------------------------------------------------------------------ #
     # Properties                                                           #
