@@ -100,7 +100,7 @@ Non-oblivious tree, NumPy backend:
 
 | Model | RMSE | Train time |
 |-------|------|------------|
-| **ScreeningBooster** | 0.4715 ± 0.0053 | 3.3 s |
+| **ScreeningBooster** | 0.4697 ± 0.0064 | 3.4 s |
 | LightGBM 4.x | 0.4711 ± 0.0042 | 0.8 s |
 | XGBoost 2.x | 0.4713 ± 0.0047 | 0.2 s |
 
@@ -307,7 +307,9 @@ These are unresolved and are the natural next directions.
    on large data.
 
 2. **Speed at scale.** On 100k–2M rows accuracy stays on par with
-   LightGBM / XGBoost (Higgs 0.8068 vs 0.8066 AUC; covertype −0.7pp), but
+   LightGBM / XGBoost (Higgs 0.8064 vs 0.8066 AUC; covertype 0.9467 vs
+   0.9494 after v0.3.1 fixed the gradient normalisation — unweighted
+   centring of g changed the split ranking under heterogeneous hessians), but
    training is 4–45× slower than XGBoost on GPU. Histogram subtraction and
    GPU-side sample routing are the next steps
    ([`REPORT_large.md`](benchmarks/REPORT_large.md), Japanese).
@@ -341,6 +343,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.2.1: Training 5–6× faster (no per-round re-traversal, vectorised predict, batched histograms) | ✅ |
 | v0.2.2: Large-scale benchmark (Higgs, covertype, 2M rows) | ✅ |
 | v0.3.0: Learned threshold (`params="auto"`, prune-based) | ✅ |
+| v0.3.1: Hessian-consistent gradient normalisation (split ranking = XGBoost gain) | ✅ |
 
 ## License
 

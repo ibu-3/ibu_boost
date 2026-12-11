@@ -66,9 +66,9 @@ print(model.mean_accept_rate())       # スクリーニングを通過した候�
 
 | データセット | 指標 | SBT（通常の木） | SBT（oblivious） | LightGBM | XGBoost |
 |---|---|---|---|---|---|
-| Adult（N=48,842） | AUC | **0.9279** | 0.9216 | 0.9281 | 0.9251 |
-| Titanic（N=1,309） | AUC | **0.8765** | 0.8732 | 0.8689 | 0.8704 |
-| California Housing（N=20,640） | RMSE | **0.4715** | — | 0.4711 | 0.4713 |
+| Adult（N=48,842） | AUC | **0.9280** | 0.9216 | 0.9281 | 0.9251 |
+| Titanic（N=1,309） | AUC | **0.8757** | 0.8732 | 0.8689 | 0.8704 |
+| California Housing（N=20,640） | RMSE | **0.4697** | — | 0.4711 | 0.4713 |
 
 LightGBM / XGBoost とほぼ同じ精度です（Titanic の差は seed 間のばらつき ±0.02 の範囲内）。
 
