@@ -16,9 +16,8 @@ Two fitting modes:
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Optional
 
 import numpy as np
 
@@ -27,7 +26,6 @@ from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
 from .screening_split import (
     ScreeningParams,
     build_all_histograms_numpy,
-    normalize_gh_numpy,
     screening_split_numpy,
 )
 
@@ -54,7 +52,7 @@ def _triton_available() -> bool:
 class _Node:
     node_id: int
     depth: int
-    sample_idx: np.ndarray
+    n_samples: int = 0
 
     is_leaf: bool = False
     leaf_value: float = 0.0
@@ -135,24 +133,15 @@ class ScreeningTree:
             self._binner = Binner(self.num_bins)
             X_binned = self._binner.fit_transform(X).astype(np.int32)
 
+        self._y_offset = float(np.mean(y)) if len(y) else 0.0
+        g = (y - self._y_offset).astype(np.float32)   # globally centred: keeps the
+        h = np.ones_like(g)                           # per-node shift well-conditioned
         if self._device == "cuda":
             import torch
-            self._y_gpu = torch.from_numpy(y).cuda()
-            self._g_gpu = None
-            self._h_gpu = None
-
-        def g_fn(idx: np.ndarray):
-            y_n = y[idx]
-            mu = float(np.mean(y_n))
-            g = (y_n - mu).astype(np.float32)
-            h = np.ones(len(idx), dtype=np.float32)
-            return g, h
-
-        def leaf_fn(idx: np.ndarray, _g, _h) -> float:
-            return float(np.mean(y[idx]))
+            g = torch.from_numpy(g).cuda(); h = torch.from_numpy(h).cuda()
 
         self._maybe_upload_X(X_binned, X_gpu=X_gpu)
-        self._bfs_core(X_binned, g_fn, leaf_fn)
+        self._grow(X_binned, g, h)
         return self
 
     def fit_gradients(
@@ -180,8 +169,9 @@ class ScreeningTree:
         g_gpu   : optional pre-loaded GPU tensor for g (skips per-round upload).
         h_gpu   : optional pre-loaded GPU tensor for h.
         """
-        g = np.asarray(g, dtype=np.float32)
-        h = np.asarray(h, dtype=np.float32)
+        if g_gpu is None:
+            g = np.asarray(g, dtype=np.float32)
+            h = np.asarray(h, dtype=np.float32)
         self._mode = "boosting"
 
         if X_binned is not None:
@@ -195,28 +185,13 @@ class ScreeningTree:
             self._binner = Binner(self.num_bins)
             X_binned = self._binner.fit_transform(X).astype(np.int32)
 
-        lam = self.params.lam
-
         if self._device == "cuda":
-            if g_gpu is not None:
-                self._g_gpu = g_gpu
-                self._h_gpu = h_gpu
-            else:
-                import torch
-                self._g_gpu = torch.from_numpy(g).cuda()
-                self._h_gpu = torch.from_numpy(h).cuda()
-            self._y_gpu = None
-
-        def g_fn(idx: np.ndarray):
-            # CPU normalisation — only used in CPU mode (_bfs_core skips this
-            # in CUDA mode and lets _screen_batch normalise on GPU instead).
-            return normalize_gh_numpy(g[idx], h[idx])
-
-        def leaf_fn(idx: np.ndarray, _g_centred: np.ndarray, _h: np.ndarray) -> float:
-            return float(-g[idx].sum() / (h[idx].sum() + lam))
+            import torch
+            g = g_gpu if g_gpu is not None else torch.from_numpy(g).cuda()
+            h = h_gpu if h_gpu is not None else torch.from_numpy(h).cuda()
 
         self._maybe_upload_X(X_binned, X_gpu=X_gpu)
-        self._bfs_core(X_binned, g_fn, leaf_fn)
+        self._grow(X_binned, g, h)
         return self
 
     def _maybe_upload_X(self, X_binned: np.ndarray, X_gpu=None) -> None:
@@ -235,208 +210,269 @@ class ScreeningTree:
             self._X_gpu = None
 
     # ------------------------------------------------------------------ #
-    # Batched histogram + screening dispatch                               #
+    # Level-wise growth with histogram subtraction                         #
     # ------------------------------------------------------------------ #
 
-    def _screen_batch(
-        self,
-        batch_items: list[tuple[np.ndarray, object, object]],
-        X_binned: np.ndarray,
-        num_bins: int,
-    ) -> list[dict]:
-        """Build histograms and run screening for a batch of nodes in one shot.
+    def _grow(self, X_binned: np.ndarray, g, h) -> None:
+        """Grow the tree level by level.
 
-        Parameters
-        ----------
-        batch_items : list of (idx [n], g_n_or_None, h_n_or_None)
-            In CUDA mode g_n/h_n are None (GPU gather+normalise instead).
-            In CPU mode g_n/h_n are pre-normalised float32 arrays.
-        X_binned    : (N, F) int32 — binned feature matrix (CPU, for CPU path).
-        num_bins    : int
-
-        Returns
-        -------
-        list of result dicts (one per item), each with
-        best_feat, best_bin, best_rho, accepted_mask, best_default_dir.
+        Every training row carries the id of the node it currently sits in
+        (``leaf_of``). Per level:
+          * per-node sums (one bincount each) give the leaf values and the
+            normalisation constants;
+          * raw G / H / count histograms are built only for the smaller child
+            of each split, the larger one is parent − smaller;
+          * missing-value stats are node total − Σ bins;
+          * the per-node gradient normalisation (GRAD_NORMALIZATION) is affine
+            per node, so it is applied to the histograms, not to the rows.
+        g / h: raw per-row arrays (NumPy, or CUDA tensors in cuda mode); in
+        standalone mode g = y − mean(y) and h = 1. In cuda mode rows never
+        leave the GPU and there is one host transfer per level.
         """
-        K = len(batch_items)
-        if K == 0:
-            return []
+        from . import screening_split as _ss
 
-        if self._device == "cuda":
+        cuda = self._device == "cuda"
+        boosting = self._mode == "boosting"
+        weighted = _ss.GRAD_NORMALIZATION == "weighted"
+        lam = self.params.lam
+        msl = self.min_samples_leaf
+        B = self._binner.max_bins()
+        N, F = X_binned.shape
+
+        if cuda:
             import torch
             from .kernels.screening_split_triton import (
-                build_histogram_triton,
-                build_missing_stats_triton,
-                normalize_gh_batched_gpu,
-                normalize_y_batched_gpu,
+                build_hist3_rows_triton,
+                node_sums_triton,
                 screening_split_triton,
             )
-            # Gather sample indices only; X/g/h come from pre-loaded GPU tensors.
-            all_idx = np.concatenate([it[0] for it in batch_items])
-            all_nid = np.concatenate([
-                np.full(len(it[0]), i, dtype=np.int32) for i, it in enumerate(batch_items)
-            ])
-            idx_t = torch.from_numpy(all_idx).long().cuda()
-            nid_t = torch.from_numpy(all_nid).long().cuda()
+            X = self._X_gpu
+            dev = X.device
+            g = g.float().contiguous(); h = h.float().contiguous()
+            W = torch.stack([torch.ones_like(g), g, h,
+                             g * g / h.clamp_min(1e-12), g * g])     # [5, N]
+            leaf_of = torch.zeros(N, dtype=torch.int64, device=dev)
 
-            X_t = self._X_gpu[idx_t]            # GPU gather — no CPU X copy
+            def node_sums(lo, K):
+                return node_sums_triton(leaf_of, W, lo, K).cpu().numpy()
 
-            if self._mode == "boosting":
-                g_raw = self._g_gpu[idx_t]       # GPU gather — no CPU g copy
-                h_raw = self._h_gpu[idx_t]
-                from . import screening_split as _ss
-                g_t, h_t = normalize_gh_batched_gpu(
-                    g_raw, h_raw, nid_t, K, weighted=(_ss.GRAD_NORMALIZATION == "weighted"))
-            else:  # standalone
-                y_raw = self._y_gpu[idx_t]
-                g_t, h_t = normalize_y_batched_gpu(y_raw, nid_t, K, std_normalize=False)
+            def build_hist(slot_of_node, K):
+                slot = torch.from_numpy(slot_of_node).to(dev)[leaf_of]
+                rows = torch.nonzero(slot >= 0).squeeze(1)
+                return build_hist3_rows_triton(X, g, h, rows.int(), slot[rows].int(), K, B)
 
-            hG, hH = build_histogram_triton(X_t, g_t, h_t, nid_t.int(), K, num_bins)
-            Gm, Hm = build_missing_stats_triton(X_t, g_t, h_t, nid_t.int(), K)
-            ones   = torch.ones_like(g_t)
-            hC, _  = build_histogram_triton(X_t, ones, ones, nid_t.int(), K, num_bins)
-            Cm, _  = build_missing_stats_triton(X_t, ones, ones, nid_t.int(), K)
-            out    = screening_split_triton(hG, hH, self.params, Gm, Hm,
-                                            hist_C=hC, C_miss=Cm,
-                                            min_child=self.min_samples_leaf)
-
-            # One device->host transfer for the whole batch.
-            keys = ("best_feat", "best_bin", "best_rho", "best_gain", "accepted_mask",
-                    "best_default_dir")
-            out = {k: out[k].cpu().numpy() for k in keys}
+            def to_dev(*arrays):    # one host -> device copy for all
+                t = torch.from_numpy(np.stack(arrays).astype(np.float32)).to(dev)
+                return tuple(t)
         else:
-            # Whole batch in one histogram pass (node index = position in batch).
-            all_idx = np.concatenate([it[0] for it in batch_items])
-            all_nid = np.concatenate([
-                np.full(len(it[0]), i, dtype=np.int64) for i, it in enumerate(batch_items)
-            ])
-            g_all = np.concatenate([it[1] for it in batch_items])
-            h_all = np.concatenate([it[2] for it in batch_items])
-            hG, hH, hC, Gm, Hm, Cm = build_all_histograms_numpy(
-                X_binned[all_idx], g_all, h_all, all_nid, K, num_bins)
-            out = screening_split_numpy(
-                hG, hH, self.params, Gm, Hm,
-                hist_C=hC, C_miss=Cm, min_child=self.min_samples_leaf,
-            )
-        keys = ("best_feat", "best_bin", "best_rho", "best_gain", "accepted_mask",
-                "best_default_dir")
-        results = [{k: out[k][i:i + 1] for k in keys} for i in range(K)]
-        if "rho" in out:  # CPU path: keep full rho for accept-rate diagnostics
-            for i, r in enumerate(results):
-                r["rho"] = out["rho"][i]
-        return results
+            X = X_binned
+            g = np.asarray(g, np.float32); h = np.asarray(h, np.float32)
+            g64, h64 = g.astype(np.float64), h.astype(np.float64)
+            weights = (g64, h64, g64 * g64 / np.maximum(h64, 1e-12), g64 * g64)
+            leaf_of = np.zeros(N, dtype=np.int64)
 
-    # ------------------------------------------------------------------ #
-    # BFS core — batched across the whole queue frontier                   #
-    # ------------------------------------------------------------------ #
+            def node_sums(lo, K):
+                M = lo + K
+                cols = [np.bincount(leaf_of, minlength=M).astype(np.float64)]
+                cols += [np.bincount(leaf_of, weights=w, minlength=M) for w in weights]
+                return np.stack(cols)[:, lo:]
 
-    def _bfs_core(
-        self,
-        X_binned: np.ndarray,
-        g_fn: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
-        leaf_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], float],
-    ) -> None:
-        N   = X_binned.shape[0]
-        B   = self._binner.max_bins()
-        F   = X_binned.shape[1]
-        cuda = self._device == "cuda"
+            def build_hist(slot_of_node, K):
+                slot = slot_of_node[leaf_of]
+                sel = np.flatnonzero(slot >= 0)
+                hG, hH, hC, *_ = build_all_histograms_numpy(
+                    X[sel], g[sel], h[sel], slot[sel], K, B)
+                return np.stack([hG, hH, hC]).astype(np.float64)
 
-        self._nodes = []
+            def to_dev(*arrays):
+                return tuple(np.asarray(a, dtype=np.float64) for a in arrays)
+
+        root = _Node(node_id=0, depth=0, n_samples=N)
+        self._nodes = [root]
+        parent = [-1]
         self._arrays = None
         self._diagnostics = ScreeningDiagnostics()
+        n_cand = int((B - 1) * F)
 
-        root = _Node(node_id=0, depth=0, sample_idx=np.arange(N, dtype=np.int32))
-        queue: deque[_Node] = deque([root])
-        self._nodes.append(root)
-        next_id = 1
+        def leaf_diag(nd):
+            self._diagnostics.nodes.append(NodeDiagnostics(
+                node_id=nd.node_id, depth=nd.depth, n_samples=nd.n_samples,
+                n_candidates=0, n_accepted=0, accept_rate=0.0,
+                rho_max=0.0, rho_mean=float("nan"), rho_median=float("nan"),
+                split_found=False,
+            ))
 
-        while queue:
-            # ---- Phase 1: drain entire queue; compute leaf values --------
-            batch_nodes = list(queue)
-            queue.clear()
-
-            splittable: list[tuple[_Node, np.ndarray, object, object]] = []
-            for node in batch_nodes:
-                idx = node.sample_idx
-                n   = len(idx)
-
-                # In CUDA mode skip CPU g_fn — GPU normalisation happens in
-                # _screen_batch.  leaf_fn ignores g_n/h_n (uses closure).
-                if cuda:
-                    g_n, h_n = None, None
+        level = [root]
+        raw, raw_pos = None, {}           # raw [3, K, F, B] hist of splittable nodes
+        while level:
+            lo = level[0].node_id                 # a level's ids are contiguous
+            S = node_sums(lo, len(level))         # rows: n, G, H, Σg²/h, Σg²
+            cand = []
+            for nd in level:
+                n, G, H = S[0, nd.node_id - lo], S[1, nd.node_id - lo], S[2, nd.node_id - lo]
+                nd.n_samples = int(round(n))
+                nd.leaf_value = (float(-G / (H + lam)) if boosting
+                                 else float(self._y_offset + G / max(n, 1.0)))
+                if nd.depth >= self.max_depth or nd.n_samples < 2 * msl:
+                    nd.is_leaf = True
+                    leaf_diag(nd)
                 else:
-                    g_n, h_n = g_fn(idx)
+                    cand.append(nd)
+            if not cand:
+                break
 
-                node.leaf_value = leaf_fn(idx, g_n, h_n)
+            if raw is None:                               # root
+                raw = build_hist(np.array([0], np.int64), 1)
+                raw_pos = {0: 0}
+            sel = [raw_pos[nd.node_id] for nd in cand]
+            if sel != list(range(raw.shape[1])):
+                raw = raw[:, sel]
+            K = len(cand)
+            ids = [nd.node_id - lo for nd in cand]
+            nk, Gk, Hk, Qk, GGk = (S[j, ids] for j in range(5))
 
-                if node.depth >= self.max_depth or n < 2 * self.min_samples_leaf:
-                    node.is_leaf = True
-                    self._diagnostics.nodes.append(NodeDiagnostics(
-                        node_id=node.node_id, depth=node.depth, n_samples=n,
-                        n_candidates=0, n_accepted=0, accept_rate=0.0,
-                        rho_max=0.0, rho_mean=float("nan"), rho_median=float("nan"),
-                        split_found=False,
-                    ))
+            # per-node affine normalisation: g' = a (g − c), h' = b h
+            if boosting:
+                hm = Hk / nk + 1e-8
+                b = 1.0 / hm
+                if weighted:
+                    hsum = Hk / hm
+                    mu = Gk / (hsum + 1e-12)
+                    r2 = hm * Qk - 2.0 * mu * Gk + mu * mu * hsum
+                    a = 1.0 / (np.sqrt(np.maximum(r2, 0.0) / nk) + 1e-8)
+                    c = np.zeros(K)
                 else:
-                    splittable.append((node, idx, g_n, h_n))
+                    c = Gk / nk
+                    a = 1.0 / (np.sqrt(np.maximum(GGk / nk - c * c, 0.0)) + 1e-8)
+            else:
+                a, c, b = np.ones(K), Gk / nk, np.ones(K)
 
-            if not splittable:
-                continue
+            rG, rH, rC = raw[0], raw[1], raw[2]
+            nk_, Gk_, Hk_, a_, c_, b_ = to_dev(nk, Gk, Hk, a, c, b)
+            Cm = nk_[:, None] - rC.sum(-1)
+            no_miss = Cm < 0.5
+            Gm = Gk_[:, None] - rG.sum(-1)
+            Hm = Hk_[:, None] - rH.sum(-1)
+            Gm[no_miss] = 0.0; Hm[no_miss] = 0.0; Cm[no_miss] = 0.0
+            hG = a_[:, None, None] * (rG - c_[:, None, None] * rC)
+            hH = b_[:, None, None] * rH
+            Gm = a_[:, None] * (Gm - c_[:, None] * Cm)
+            Hm = b_[:, None] * Hm
 
-            # ---- Phase 2: single batched histogram + screening call ------
-            batch_items = [(idx, g_n, h_n) for _, idx, g_n, h_n in splittable]
-            results     = self._screen_batch(batch_items, X_binned, B)
+            if cuda:
+                out = screening_split_triton(
+                    hG.contiguous(), hH.contiguous(), self.params,
+                    Gm.contiguous(), Hm.contiguous(),
+                    hist_C=rC.contiguous(), C_miss=Cm.contiguous(), min_child=msl)
+                bf = out["best_feat"].long().clamp_min(0)
+                bb = out["best_bin"].long().clamp_min(0)
+                dd = out["best_default_dir"].long()
+                ar = torch.arange(K, device=dev)
+                n_left = (rC[ar, bf].cumsum(1).gather(1, bb[:, None]).squeeze(1)
+                          + Cm[ar, bf] * (dd == 0))
+                host = torch.stack([out["best_feat"].double(), out["best_bin"].double(),
+                                    out["best_gain"].double(), out["accepted_mask"].double(),
+                                    dd.double(), n_left.double(),
+                                    out["best_rho"].double()]).cpu().numpy()
+                feat_h, bin_h, gain_h, acc_h, dd_h, nl_h, rho_h = host
+                rho_full = None
+            else:
+                out = screening_split_numpy(
+                    hG.astype(np.float32), hH.astype(np.float32), self.params,
+                    Gm.astype(np.float32), Hm.astype(np.float32),
+                    hist_C=rC.astype(np.float32), C_miss=Cm.astype(np.float32),
+                    min_child=msl)
+                feat_h = out["best_feat"]; bin_h = out["best_bin"]; gain_h = out["best_gain"]
+                acc_h = out["accepted_mask"]; dd_h = out["best_default_dir"]
+                rho_h = out["best_rho"]; rho_full = out.get("rho")
+                ar = np.arange(K)
+                bf = np.maximum(feat_h, 0).astype(np.int64); bb = np.maximum(bin_h, 0).astype(np.int64)
+                nl_h = (np.cumsum(rC[ar, bf], axis=1)[ar, bb]
+                        + Cm[ar, bf] * (dd_h == 0))
 
-            # ---- Phase 3: apply each split result -----------------------
-            for (node, idx, g_n, h_n), result in zip(splittable, results):
-                n  = len(idx)
-                rho_flat = result.get("rho", np.array([result["best_rho"][0]])).ravel()
+            # ---- apply splits (host) ------------------------------------
+            next_level, pairs = [], []
+            for i, nd in enumerate(cand):
+                rho_flat = (np.asarray(rho_full[i]).ravel() if rho_full is not None
+                            else np.array([float(rho_h[i])]))
                 accepted_vals = rho_flat[rho_flat > 0.0]
-                n_cand = int((B - 1) * F)
-                n_acc  = len(accepted_vals)
+                n_acc = len(accepted_vals)
                 self._diagnostics.nodes.append(NodeDiagnostics(
-                    node_id=node.node_id, depth=node.depth, n_samples=n,
+                    node_id=nd.node_id, depth=nd.depth, n_samples=nd.n_samples,
                     n_candidates=n_cand, n_accepted=n_acc,
                     accept_rate=n_acc / n_cand if n_cand > 0 else 0.0,
                     rho_max=float(rho_flat.max()),
                     rho_mean=float(accepted_vals.mean()) if n_acc > 0 else float("nan"),
                     rho_median=float(np.median(accepted_vals)) if n_acc > 0 else float("nan"),
-                    split_found=bool(result["accepted_mask"][0]),
+                    split_found=bool(acc_h[i]),
                 ))
-
-                if not result["accepted_mask"][0]:
-                    node.is_leaf = True
+                n_l = int(round(float(nl_h[i]))); n_r = nd.n_samples - n_l
+                if not acc_h[i] or n_l < msl or n_r < msl:
+                    nd.is_leaf = True
                     continue
+                nd.split_feature = int(feat_h[i])
+                nd.split_bin = int(bin_h[i])
+                nd.split_threshold = self._binner.threshold(nd.split_feature, nd.split_bin)
+                nd.default_dir = int(dd_h[i])
+                nd.split_gain = float(gain_h[i])
+                L = _Node(len(self._nodes), nd.depth + 1, n_samples=n_l)
+                R = _Node(len(self._nodes) + 1, nd.depth + 1, n_samples=n_r)
+                nd.left_child, nd.right_child = L.node_id, R.node_id
+                self._nodes += [L, R]
+                parent += [nd.node_id, nd.node_id]
+                next_level += [L, R]
+                pairs.append((i, L, R))
+            if not pairs:
+                break
 
-                best_feat   = int(result["best_feat"][0])
-                best_bin    = int(result["best_bin"][0])
-                default_dir = int(result["best_default_dir"][0])
+            # ---- route rows ----------------------------------------------
+            M = len(self._nodes)
+            feat_of = np.zeros(M, np.int64); bin_of = np.zeros(M, np.int64)
+            dd_of = np.zeros(M, bool); left_of = np.full(M, -1, np.int64)
+            for _, L, _R in pairs:
+                p = self._nodes[parent[L.node_id]]
+                feat_of[p.node_id] = p.split_feature; bin_of[p.node_id] = p.split_bin
+                dd_of[p.node_id] = p.default_dir == 1; left_of[p.node_id] = L.node_id
+            if cuda:
+                tab = torch.from_numpy(np.stack([left_of, feat_of, bin_of, dd_of])).to(dev)
+                lt, ft, bt, dt = tab[:, leaf_of]
+                x = X.gather(1, ft[:, None]).squeeze(1)
+                right = (x > bt) | ((x < 0) & (dt > 0))
+                leaf_of = torch.where(lt >= 0, lt + right.long(), leaf_of)
+            else:
+                rows = np.flatnonzero(left_of[leaf_of] >= 0)
+                lo = leaf_of[rows]
+                x = X[rows, feat_of[lo]]
+                right = (x > bin_of[lo]) | ((x < 0) & dd_of[lo])
+                leaf_of[rows] = left_of[lo] + right
 
-                feat_vals  = X_binned[idx, best_feat]
-                goes_right = feat_vals > best_bin
-                if default_dir == 1:
-                    goes_right = goes_right | (feat_vals < 0)
-                left_mask  = ~goes_right
-                right_mask = goes_right
+            # ---- histograms for the next level: smaller child + subtraction
+            splittable = {nd.node_id for nd in next_level
+                          if nd.depth < self.max_depth and nd.n_samples >= 2 * msl}
+            slot_of = np.full(M, -1, np.int64)
+            jobs = []
+            for i, L, R in pairs:
+                if L.node_id in splittable or R.node_id in splittable:
+                    small, large = (L, R) if L.n_samples <= R.n_samples else (R, L)
+                    slot_of[small.node_id] = len(jobs)
+                    jobs.append((i, small, large))
+            if jobs:
+                small_raw = build_hist(slot_of, len(jobs))
+                parts, raw_pos = [], {}
+                for j, (i, small, large) in enumerate(jobs):
+                    for nd, part in ((small, small_raw[:, j]), (large, raw[:, i] - small_raw[:, j])):
+                        if nd.node_id in splittable:
+                            raw_pos[nd.node_id] = len(parts)
+                            parts.append(part)
+                raw = torch.stack(parts, 1) if cuda else np.stack(parts, 1)
+                empty = raw[2] < 0.5
+                raw[0][empty] = 0.0; raw[1][empty] = 0.0; raw[2][empty] = 0.0
+            else:
+                raw, raw_pos = None, {}
+            level = next_level
 
-                if left_mask.sum() < self.min_samples_leaf or right_mask.sum() < self.min_samples_leaf:
-                    node.is_leaf = True
-                    continue
-
-                node.split_feature   = best_feat
-                node.split_bin       = best_bin
-                node.split_threshold = self._binner.threshold(best_feat, best_bin)
-                node.default_dir     = default_dir
-                node.split_gain      = float(result["best_gain"][0])
-
-                left_node  = _Node(next_id,     node.depth + 1, idx[left_mask])
-                right_node = _Node(next_id + 1, node.depth + 1, idx[right_mask])
-                next_id += 2
-                node.left_child  = left_node.node_id
-                node.right_child = right_node.node_id
-                self._nodes += [left_node, right_node]
-                queue += [left_node, right_node]
+        self._parent = np.asarray(parent, dtype=np.int64)
+        self._train_leaf_of = leaf_of      # NumPy, or CUDA tensor in cuda mode
 
     # ------------------------------------------------------------------ #
     # Predict                                                              #
@@ -523,14 +559,39 @@ class ScreeningTree:
         self._arrays = None
         return self
 
+    def _resolved_leaf_values(self) -> np.ndarray:
+        """Value per original node id of the leaf it ends in after prune()."""
+        M = len(self._parent)
+        is_leaf = np.zeros(M, bool); val = np.zeros(M, np.float32)
+        for nd in self._nodes:
+            is_leaf[nd.node_id] = nd.is_leaf; val[nd.node_id] = nd.leaf_value
+        res = np.arange(M)
+        for i in range(1, M):            # parents have smaller ids (BFS order)
+            if is_leaf[res[self._parent[i]]]:
+                res[i] = res[self._parent[i]]
+        return val[res]
+
     def train_predictions(self, n_samples: int) -> np.ndarray:
         """Leaf values for the training rows, from the routing done during fit
-        (no re-traversal; identical to predict(X_train) by construction)."""
-        out = np.empty(n_samples, dtype=np.float32)
-        for nd in self._nodes:
-            if nd.is_leaf:
-                out[nd.sample_idx] = nd.leaf_value
-        return out
+        (no re-traversal; identical to predict(X_train) by construction).
+        Honours prune(): rows of a pruned subtree get the new leaf's value."""
+        assert self._train_leaf_of is not None, "training state was released"
+        leaf_of = self._train_leaf_of
+        if not isinstance(leaf_of, np.ndarray):
+            leaf_of = leaf_of.cpu().numpy()
+        return self._resolved_leaf_values()[leaf_of]
+
+    def train_predictions_gpu(self):
+        """As train_predictions, as a CUDA tensor (cuda mode only)."""
+        import torch
+        vals = torch.from_numpy(self._resolved_leaf_values()).to(self._train_leaf_of.device)
+        return vals[self._train_leaf_of]
+
+    def release_train_state(self) -> None:
+        """Drop the per-training-row routing (O(N) memory per tree); after
+        this only predict() is available. Called by ScreeningBooster."""
+        self._train_leaf_of = None
+        self._X_gpu = None
 
     # ------------------------------------------------------------------ #
     # Properties                                                           #

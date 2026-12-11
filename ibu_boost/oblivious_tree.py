@@ -451,8 +451,14 @@ class ObliviousTree:
 
     def train_predictions(self, n_samples: int) -> np.ndarray:
         """Leaf values for the training rows, from the routing done during fit."""
+        assert self._train_leaf_of is not None, "training state was released"
         assert len(self._train_leaf_of) == n_samples
         return self._leaf_values[self._train_leaf_of]
+
+    def release_train_state(self) -> None:
+        """Drop the per-training-row routing (O(N) memory per tree)."""
+        self._train_leaf_of = None
+        self._X_gpu = None
 
     # ------------------------------------------------------------------ #
     # Properties                                                           #

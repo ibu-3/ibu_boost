@@ -433,3 +433,102 @@ def normalize_y_batched_gpu(
 
     h = torch.ones_like(g)
     return g, h
+
+
+# ---------------------------------------------------------------------------
+# Level-wise builder support (v0.4): raw G/H/count histograms for a subset of
+# rows, written in one pass. Missing-value stats are not accumulated: the
+# caller derives them as node total − Σ_bins.
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _hist3_rows_kernel(
+    X_ptr,            # [N, F] int32 (binned; -1 = missing)
+    G_ptr,            # [N] f32
+    H_ptr,            # [N] f32
+    ROWS_ptr,         # [M] int32 — rows to accumulate
+    SLOT_ptr,         # [M] int32 — histogram slot of each listed row
+    OUT_ptr,          # [3, K, F, B] f32 — G, H, count
+    M,
+    KFB,              # K * F * B (stride between G / H / count planes)
+    F: tl.constexpr,
+    B: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < M
+    row  = tl.load(ROWS_ptr + offs, mask=mask, other=0).to(tl.int64)
+    slot = tl.load(SLOT_ptr + offs, mask=mask, other=0).to(tl.int64)
+    g = tl.load(G_ptr + row, mask=mask, other=0.0)
+    h = tl.load(H_ptr + row, mask=mask, other=0.0)
+    one = tl.full((BLOCK,), 1.0, tl.float32)
+    for f in tl.static_range(F):
+        x = tl.load(X_ptr + row * F + f, mask=mask, other=-1)
+        valid = mask & (x >= 0)
+        p = (slot * F + f) * B + x
+        tl.atomic_add(OUT_ptr + p, g, mask=valid)
+        tl.atomic_add(OUT_ptr + KFB + p, h, mask=valid)
+        tl.atomic_add(OUT_ptr + 2 * KFB + p, one, mask=valid)
+
+
+def build_hist3_rows_triton(
+    X_binned: torch.Tensor,   # [N, F] int32 on CUDA
+    g: torch.Tensor,          # [N] f32
+    h: torch.Tensor,          # [N] f32
+    rows: torch.Tensor,       # [M] int32 — rows to accumulate
+    slot: torch.Tensor,       # [M] int32 — slot in [0, K) per listed row
+    num_slots: int,
+    num_bins: int,
+) -> torch.Tensor:
+    """Return [3, K, F, B] float32 histograms (G, H, count) over the listed
+    rows; missing-bin entries are skipped."""
+    N, F = X_binned.shape
+    out = torch.zeros((3, num_slots, F, num_bins), device=X_binned.device, dtype=torch.float32)
+    M = int(rows.numel())
+    if M == 0:
+        return out
+    BLOCK = 512
+    _hist3_rows_kernel[(triton.cdiv(M, BLOCK),)](
+        X_binned.contiguous(), g.contiguous(), h.contiguous(),
+        rows.contiguous(), slot.contiguous(), out,
+        M, num_slots * F * num_bins, F=F, B=num_bins, BLOCK=BLOCK,
+    )
+    return out
+
+
+@triton.jit
+def _node_sums_kernel(
+    LEAF_ptr,         # [N] int64 — node id per row
+    W_ptr,            # [NW, N] f32 — per-row quantities to sum
+    OUT_ptr,          # [NW, K] f64
+    N, lo, K,
+    NW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    KB: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    kid = tl.program_id(1)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    slot = tl.load(LEAF_ptr + offs, mask=mask, other=-1) - lo
+    ks = kid * KB + tl.arange(0, KB)
+    oh = ((slot[:, None] == ks[None, :]) & mask[:, None]).to(tl.float32)    # [BLOCK, KB]
+    for j in tl.static_range(NW):
+        w = tl.load(W_ptr + j * N + offs, mask=mask, other=0.0)
+        s = tl.sum(oh * w[:, None], axis=0)                                  # block partial (f32)
+        tl.atomic_add(OUT_ptr + j * K + ks, s.to(tl.float64), mask=ks < K)   # across blocks (f64)
+
+
+def node_sums_triton(leaf_of: torch.Tensor, W: torch.Tensor, lo: int, K: int) -> torch.Tensor:
+    """Σ_rows W[:, row] grouped by node id in [lo, lo + K) → [NW, K] float64.
+
+    Block-local sums in float32, accumulated across blocks in float64: avoids
+    both bincount's host sync and heavily-contended float64 atomics."""
+    NW, N = W.shape
+    out = torch.zeros((NW, K), device=W.device, dtype=torch.float64)
+    BLOCK, KB = 256, 32
+    _node_sums_kernel[(triton.cdiv(N, BLOCK), triton.cdiv(K, KB))](
+        leaf_of.contiguous(), W.contiguous(), out, N, lo, K, NW=NW, BLOCK=BLOCK, KB=KB)
+    return out

@@ -189,15 +189,25 @@ class ScreeningBooster:
             val_pred = np.full(len(y_val), self.base_score_, dtype=np.float32)
             self.best_thresholds_ = []
 
-        for _ in range(self.n_estimators):
-            g, h = self._gradients(y, y_pred)
+        # CUDA + non-oblivious: predictions, gradients and row routing stay on
+        # the GPU for the whole fit (no per-round host round trip).
+        gpu_loop = self.device == "cuda" and self.tree_type == "non_oblivious"
+        if gpu_loop:
+            import torch
+            y_t = torch.from_numpy(y).cuda()
+            y_pred_t = torch.from_numpy(y_pred).cuda()
 
-            # For CUDA: upload g/h once per round (they change each round).
+        for _ in range(self.n_estimators):
             g_gpu = h_gpu = None
-            if self.device == "cuda":
-                import torch
-                g_gpu = torch.from_numpy(g).cuda()
-                h_gpu = torch.from_numpy(h).cuda()
+            if gpu_loop:
+                g = h = None
+                g_gpu, h_gpu = self._gradients_torch(y_t, y_pred_t)
+            else:
+                g, h = self._gradients(y, y_pred)
+                if self.device == "cuda":   # oblivious: upload g/h once per round
+                    import torch
+                    g_gpu = torch.from_numpy(g).cuda()
+                    h_gpu = torch.from_numpy(h).cuda()
 
             tree = self._make_tree()
             tree.fit_gradients(
@@ -216,7 +226,11 @@ class ScreeningBooster:
             self.round_diagnostics_.append(tree.diagnostics)
             # Training-set predictions come from the routing done during fit
             # (no per-round re-traversal of X).
-            y_pred = y_pred + self.learning_rate * tree.train_predictions(len(y))
+            if gpu_loop:
+                y_pred_t += self.learning_rate * tree.train_predictions_gpu()
+            else:
+                y_pred = y_pred + self.learning_rate * tree.train_predictions(len(y))
+            tree.release_train_state()
 
         return self
 
@@ -256,6 +270,16 @@ class ScreeningBooster:
             g = (p - y).astype(np.float32)
             h = (p * (1.0 - p)).astype(np.float32)
             h = np.clip(h, 1e-6, None)  # avoid h=0 when p→0 or p→1
+        return g, h
+
+    def _gradients_torch(self, y, y_pred):
+        """_gradients on CUDA tensors (same formulas, float64 internally)."""
+        import torch
+        if self.objective == "regression":
+            return (y_pred - y).float(), torch.ones_like(y)
+        p = torch.sigmoid(y_pred.double().clamp(-500.0, 500.0)).float()
+        g = (p - y).float()
+        h = (p.double() * (1.0 - p.double())).float().clamp_min(1e-6)
         return g, h
 
     def _make_tree(self):
