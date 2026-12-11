@@ -62,6 +62,7 @@ class _Node:
     split_bin: int = -1
     split_threshold: float = float("nan")
     default_dir: int = 0  # 0=missing→left, 1=missing→right
+    split_gain: float = float("nan")  # screened statistic x of the chosen split
     left_child: int = -1
     right_child: int = -1
 
@@ -305,7 +306,8 @@ class ScreeningTree:
                                             min_child=self.min_samples_leaf)
 
             # One device->host transfer for the whole batch.
-            keys = ("best_feat", "best_bin", "best_rho", "accepted_mask", "best_default_dir")
+            keys = ("best_feat", "best_bin", "best_rho", "best_gain", "accepted_mask",
+                    "best_default_dir")
             out = {k: out[k].cpu().numpy() for k in keys}
         else:
             # Whole batch in one histogram pass (node index = position in batch).
@@ -321,7 +323,8 @@ class ScreeningTree:
                 hG, hH, self.params, Gm, Hm,
                 hist_C=hC, C_miss=Cm, min_child=self.min_samples_leaf,
             )
-        keys = ("best_feat", "best_bin", "best_rho", "accepted_mask", "best_default_dir")
+        keys = ("best_feat", "best_bin", "best_rho", "best_gain", "accepted_mask",
+                "best_default_dir")
         results = [{k: out[k][i:i + 1] for k in keys} for i in range(K)]
         if "rho" in out:  # CPU path: keep full rho for accept-rate diagnostics
             for i, r in enumerate(results):
@@ -429,6 +432,7 @@ class ScreeningTree:
                 node.split_bin       = best_bin
                 node.split_threshold = self._binner.threshold(best_feat, best_bin)
                 node.default_dir     = default_dir
+                node.split_gain      = float(result["best_gain"][0])
 
                 left_node  = _Node(next_id,     node.depth + 1, idx[left_mask])
                 right_node = _Node(next_id + 1, node.depth + 1, idx[right_mask])
@@ -459,11 +463,19 @@ class ScreeningTree:
             self._arrays = (feat, thr, left, right, ddir, leaf, val)
         return self._arrays
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Vectorised traversal: one pass per depth level over all rows."""
+    def predict(self, X: np.ndarray, prune_below: Optional[float] = None) -> np.ndarray:
+        """Vectorised traversal: one pass per depth level over all rows.
+
+        prune_below: if given, treat every split whose screened gain is below
+        this threshold as a leaf — i.e. predict as the tree that would have
+        been grown with screening threshold ``prune_below`` (the split chosen
+        at each node does not depend on the threshold, only acceptance does).
+        """
         assert self._binner is not None, "Call fit() or fit_gradients() first."
         X = np.asarray(X, dtype=np.float64)
         feat, thr, left, right, ddir, leaf, val = self._node_arrays()
+        if prune_below is not None:
+            leaf = leaf | (self._gain_array() < prune_below)
         node = np.zeros(len(X), dtype=np.int64)
         rows = np.arange(len(X))
         active = ~leaf[node]
@@ -478,6 +490,42 @@ class ScreeningTree:
             node[active] = np.where(go_right, right[nd], left[nd])
             active = ~leaf[node]
         return val[node]
+
+    def _gain_array(self) -> np.ndarray:
+        n = max(nd.node_id for nd in self._nodes) + 1
+        gain = np.full(n, np.inf)
+        for nd in self._nodes:
+            if not nd.is_leaf:
+                gain[nd.node_id] = nd.split_gain
+        return gain
+
+    def prune(self, threshold: float) -> "ScreeningTree":
+        """Turn every split with screened gain < threshold into a leaf and drop
+        the now-unreachable subtrees. The result equals the tree grown with
+        screening threshold ``threshold`` (given the same gradients)."""
+        by_id = {nd.node_id: nd for nd in self._nodes}
+        kept, stack = [], [0]
+        while stack:
+            nd = by_id[stack.pop()]
+            kept.append(nd)
+            if nd.is_leaf:
+                continue
+            if nd.split_gain < threshold:
+                nd.is_leaf = True
+                nd.split_feature = nd.split_bin = nd.left_child = nd.right_child = -1
+                nd.split_threshold = float("nan")
+                continue
+            stack += [nd.left_child, nd.right_child]
+        self._nodes = sorted(kept, key=lambda nd: nd.node_id)
+        self._arrays = None
+        return self
+
+    def make_noop(self) -> "ScreeningTree":
+        """Collapse to a single leaf with value 0 (the tree contributes nothing)."""
+        self.prune(float("inf"))
+        self._nodes[0].leaf_value = 0.0
+        self._arrays = None
+        return self
 
     def train_predictions(self, n_samples: int) -> np.ndarray:
         """Leaf values for the training rows, from the routing done during fit

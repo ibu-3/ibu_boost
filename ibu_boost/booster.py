@@ -61,7 +61,30 @@ class ScreeningBooster:
     device : {"cpu", "cuda"}
         "cuda" routes histogram building and screening through Triton kernels;
         requires torch + triton installed and a CUDA-capable GPU.
+
+    Learned threshold (params="auto")
+    ---------------------------------
+    The screening threshold only decides *whether* a node splits, never
+    *which* split it takes, so a tree grown with threshold c equals the tree
+    grown with no threshold and then pruned at every split whose gain is
+    below c. With params="auto" each round grows the unthresholded tree
+    (chi2 mode) and evaluates every c in ``auto_grid`` on a validation set by
+    pruning (cheap: no regrowth). The per-round best c* is noisy, and acting
+    on it greedily stalls training (once a tree is rejected, the next round
+    regrows the same tree and rejects it again). The threshold actually used
+    is the median of c* over the last ``auto_window`` rounds (padded with
+    the default c = 2 at the start): robust to occasional noisy picks — a
+    mean, even in log space, is dragged up by a single "reject everything"
+    pick — yet it rises to reject everything once that is the consistent
+    verdict (validation-based early stopping). Thresholds used are in
+    ``thresholds_``, per-round picks in ``best_thresholds_``. Validation
+    data: ``eval_set`` passed to fit(), else a random ``validation_fraction``
+    of the training data.
     """
+
+    # 1e4 ~ "reject everything" (collapses a tree to its root on any data size
+    # where a single split explains < 1e4 / n of the variance).
+    AUTO_GRID = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 1e4)
 
     def __init__(
         self,
@@ -70,10 +93,14 @@ class ScreeningBooster:
         max_depth: int = 6,
         min_samples_leaf: int = 20,
         num_bins: int = 255,
-        params: Optional[ScreeningParams] = None,
+        params=None,   # ScreeningParams | None (default) | "auto"
         tree_type: Literal["non_oblivious", "oblivious"] = "non_oblivious",
         objective: Literal["regression", "binary"] = "regression",
         device: str = "cpu",
+        auto_grid: Optional[tuple] = None,
+        validation_fraction: float = 0.2,
+        random_state: int = 0,
+        auto_window: int = 10,
     ):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
@@ -91,9 +118,21 @@ class ScreeningBooster:
         # neutral on full California / Adult. The previous default (fraction
         # threshold t≈3.4e-4) was a no-op on small data and rejected useful
         # splits on large data. See benchmarks/REPORT_screening_value.md.
-        if params is None:
+        self.auto_threshold = isinstance(params, str) and params == "auto"
+        if isinstance(params, str) and not self.auto_threshold:
+            raise ValueError(f"params must be ScreeningParams, None or 'auto', got {params!r}")
+        if self.auto_threshold:
+            # grow without a threshold; each round is pruned to the chosen c
+            params = ScreeningParams.from_threshold(0.0, gain_mode="chi2", lam=1.0)
+        elif params is None:
             params = ScreeningParams.from_threshold(2.0, gain_mode="chi2", lam=1.0)
         self.params = params
+        self.auto_grid = tuple(auto_grid) if auto_grid is not None else self.AUTO_GRID
+        self.validation_fraction = validation_fraction
+        self.auto_window = auto_window
+        self.random_state = random_state
+        self.thresholds_: list[float] = []
+        self.eval_loss_: list[float] = []
 
         self.trees_: list = []
         self.base_score_: float = 0.0
@@ -104,9 +143,22 @@ class ScreeningBooster:
     # Fit                                                                  #
     # ------------------------------------------------------------------ #
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "ScreeningBooster":
+    def fit(self, X: np.ndarray, y: np.ndarray, eval_set=None) -> "ScreeningBooster":
+        """eval_set: optional (X_val, y_val); used to choose the threshold each
+        round when params="auto" (otherwise ignored)."""
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float32)
+
+        X_val = y_val = None
+        if self.auto_threshold:
+            if eval_set is not None:
+                X_val = np.asarray(eval_set[0], dtype=np.float64)
+                y_val = np.asarray(eval_set[1], dtype=np.float32)
+            else:
+                perm = np.random.default_rng(self.random_state).permutation(len(X))
+                n_val = max(1, int(round(self.validation_fraction * len(X))))
+                vi, ti = perm[:n_val], perm[n_val:]
+                X_val, y_val, X, y = X[vi], y[vi], X[ti], y[ti]
 
         if self.objective == "regression":
             self.base_score_ = float(np.mean(y))
@@ -131,6 +183,11 @@ class ScreeningBooster:
 
         self.trees_ = []
         self.round_diagnostics_ = []
+        self.thresholds_ = []
+        self.eval_loss_ = []
+        if self.auto_threshold:
+            val_pred = np.full(len(y_val), self.base_score_, dtype=np.float32)
+            self.best_thresholds_ = []
 
         for _ in range(self.n_estimators):
             g, h = self._gradients(y, y_pred)
@@ -152,6 +209,9 @@ class ScreeningBooster:
                 h_gpu=h_gpu,
             )
 
+            if self.auto_threshold:
+                val_pred = self._choose_and_prune(tree, X_val, y_val, val_pred)
+
             self.trees_.append(tree)
             self.round_diagnostics_.append(tree.diagnostics)
             # Training-set predictions come from the routing done during fit
@@ -159,6 +219,31 @@ class ScreeningBooster:
             y_pred = y_pred + self.learning_rate * tree.train_predictions(len(y))
 
         return self
+
+    def _loss(self, y: np.ndarray, raw: np.ndarray) -> float:
+        if self.objective == "regression":
+            return float(np.mean((y - raw) ** 2))
+        p = np.clip(_sigmoid(raw).astype(np.float64), 1e-7, 1 - 1e-7)
+        return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+
+    def _choose_and_prune(self, tree, X_val, y_val, val_pred):
+        """Find this round's best threshold c* on the validation set (ties ->
+        larger c, the simpler tree), update the smoothed threshold, prune the
+        tree at it and return the updated validation predictions."""
+        best_c, best_loss = None, np.inf
+        for c in sorted(self.auto_grid, reverse=True):
+            loss = self._loss(y_val, val_pred + self.learning_rate * tree.predict(X_val, prune_below=c))
+            if loss < best_loss - 1e-12:
+                best_c, best_loss = c, loss
+        self.best_thresholds_.append(float(best_c))
+        recent = self.best_thresholds_[-self.auto_window:]
+        recent = [2.0] * (self.auto_window - len(recent)) + recent   # default prior
+        c = float(np.median(recent))
+        tree.prune(c)
+        new_pred = (val_pred + self.learning_rate * tree.predict(X_val)).astype(np.float32)
+        self.thresholds_.append(c)
+        self.eval_loss_.append(self._loss(y_val, new_pred))
+        return new_pred
 
     def _gradients(
         self, y: np.ndarray, y_pred: np.ndarray

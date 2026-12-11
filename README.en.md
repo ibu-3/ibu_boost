@@ -312,12 +312,14 @@ These are unresolved and are the natural next directions.
    GPU-side sample routing are the next steps
    ([`REPORT_large.md`](benchmarks/REPORT_large.md), Japanese).
 
-3. **Learnable `(s_w, s_r)`.** The closed-form gradients
-   `∂ρ/∂s_w` and `∂ρ/∂s_r` are already implemented in
-   `screening_split.py` (the sign of `∂ρ/∂s_w` was fixed in v0.2.0 and
-   both are now checked against finite differences) but unused. Since
-   `(s_w, s_r)` only act through the threshold t, learning them reduces to
-   learning a single scalar (c in χ² mode).
+3. **Learned threshold.** Implemented as `params="auto"` (v0.3.0): since the
+   threshold never changes which split is chosen, a tree grown with
+   threshold c equals the unthresholded tree pruned at c, so every c is
+   evaluated on validation data without regrowing. The threshold used is the
+   median of the per-round best c over the last 10 rounds. In one fit it
+   gets most of the benefit of a 9-fit grid search on small/noisy data, but
+   loses to fixed c=2 on large data (20% of rows go to validation), so it
+   is not the default.
 
 Contributions, criticism, and counter-experiments are all welcome.
 
@@ -337,7 +339,8 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.1.2: Candidate-level min_samples_leaf, gain-based selection, bincount histograms | ✅ |
 | v0.2.0: n-aware χ² screening threshold as default (California RMSE 0.4832 → 0.4715) | ✅ |
 | v0.2.1: Training 5–6× faster (no per-round re-traversal, vectorised predict, batched histograms) | ✅ |
-| Phase 2: Learnable `(s_w, s_r)` via differentiable surrogate | 🔜 |
+| v0.2.2: Large-scale benchmark (Higgs, covertype, 2M rows) | ✅ |
+| v0.3.0: Learned threshold (`params="auto"`, prune-based) | ✅ |
 
 ## License
 

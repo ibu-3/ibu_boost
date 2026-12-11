@@ -339,12 +339,14 @@ def screening_split_triton(
     best_rho = best_rho_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1)
     best_bin = best_bin_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1)
     best_dir = best_dir_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1)
+    best_gain = best_norm_per_feat.gather(1, best_feat.unsqueeze(1)).squeeze(1).clamp_min(0.0)
     accepted = best_rho > 0.0
 
     return {
         "best_feat":        best_feat.to(torch.int32),
         "best_bin":         best_bin.to(torch.int32),
         "best_rho":         best_rho,
+        "best_gain":        best_gain,
         "accepted_mask":    accepted,
         "best_default_dir": best_dir.to(torch.int8),
     }
