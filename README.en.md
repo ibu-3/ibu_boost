@@ -253,16 +253,22 @@ datasets, a fixed c=2 lowers test loss by ~3% on average vs. no screening
 default transfers across dataset sizes. Details:
 [`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md) (Japanese).
 
-### 35 tabular datasets (Grinsztajn et al. 2022, v0.5.0)
+### 35 tabular datasets (Grinsztajn et al. 2022, v0.6.0)
 
-| | defaults: mean rank / wins | tuned (20 random configs): mean rank / wins |
+Tuned with 20 random configs per model, the bin count (255 / 1023) included
+in every model's search:
+
+| | tuned: mean rank | vs LightGBM (win / loss) |
 |---|---|---|
-| SBT leaf-wise (+ subsampling when tuned) | **1.89 / 16** | 2.49 / 10 |
-| LightGBM | 2.20 / 9 | **1.71 / 19** |
-| XGBoost | 3.11 / 7 | 2.74 / 6 |
+| SBT leaf-wise + subsampling | **2.77** | 17 / 12 (p=0.68) |
+| LightGBM | 2.89 | — |
+| XGBoost | 4.26 | 6 / 24 |
 
-With library defaults SBT leaf-wise ranks first (20–14 head-to-head vs
-LightGBM); tuned, LightGBM wins (SBT 12–20, median gap −0.0002 AUC/R²).
+With matched bin counts SBT and LightGBM are statistically
+indistinguishable (mean gap −0.0003); SBT beats XGBoost (p=0.02). Most of
+the v0.5.0 tuned gap came from a binning defect — percentile cuts lost bins
+on features with many tied values — fixed in v0.6.0 with LightGBM-style
+greedy binning. SBT still needs ~40× the CPU time.
 Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
 
 ## Key features
@@ -339,10 +345,10 @@ These are unresolved and are the natural next directions.
    loses to fixed c=2 on large data (20% of rows go to validation), so it
    is not the default.
 
-4. **Beating tuned LightGBM.** Tuned vs tuned, SBT is 12–20 against
-   LightGBM; the largest losses are on interaction-heavy data (nyc-taxi,
-   covertype). Whether the threshold interacts badly with early stopping or
-   the larger search space dilutes a 20-config search is not yet separated.
+4. **Do screening and shrinkage help accuracy?** With matched bin counts SBT
+   ties tuned LightGBM (v0.6.0). The open question is whether the threshold
+   and James–Stein shrinkage contribute, isolated by refitting SBT on
+   LightGBM's tuned configs while varying only c and k.
 
 Contributions, criticism, and counter-experiments are all welcome.
 
