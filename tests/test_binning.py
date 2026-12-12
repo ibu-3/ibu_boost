@@ -62,3 +62,47 @@ def test_missing_and_constant():
     assert list(Xb[1:3, 0]) == [0, 1]
     assert b.num_bins_per_feature()[1] == 1
     assert np.all(Xb[:, 1] == 0)
+
+
+# --- greedy (LightGBM-style) binning -------------------------------------------------
+
+def test_greedy_keeps_bins_under_heavy_ties():
+    # half the rows are exactly 0: percentile cuts collapse, greedy cuts do not
+    rng = np.random.default_rng(0)
+    x = np.concatenate([np.zeros(5000), rng.normal(size=5000)])[:, None]
+    q = Binner(255, method="quantile").fit(x).num_bins_per_feature()[0]
+    g = Binner(255, method="greedy").fit(x).num_bins_per_feature()[0]
+    assert g > 1.5 * q
+    assert g <= 255
+    xb = Binner(255).fit_transform(x)[:, 0]
+    assert (xb == xb[np.argmin(np.abs(x[:, 0]))]).sum() == 5000   # the tied value has its own bin
+
+
+def test_greedy_cuts_lie_between_distinct_values_and_are_balanced():
+    rng = np.random.default_rng(1)
+    x = rng.exponential(size=(20000, 1))
+    b = Binner(64).fit(x)
+    cuts = b.bin_edges_[0][1:-1]
+    assert np.all(np.diff(cuts) > 0)
+    assert len(cuts) <= 63
+    counts = np.bincount(b.transform(x)[:, 0])
+    assert counts.max() < 2 * len(x) / len(counts)
+
+
+def test_greedy_respects_bin_budget_with_many_big_values():
+    # 300 distinct values, each frequent enough to "deserve" its own bin under 255 bins
+    x = np.repeat(np.arange(300.0), 50)[:, None]
+    b = Binner(255).fit(x)
+    assert b.num_bins_per_feature()[0] <= 255
+
+
+def test_low_cardinality_identical_across_methods():
+    x = np.array([[0.0], [1.0], [1.0], [2.0], [np.nan]])
+    for m in ("greedy", "quantile"):
+        b = Binner(255, method=m).fit(x)
+        np.testing.assert_array_equal(b.transform(x)[:, 0], [0, 1, 1, 2, MISSING_BIN])
+
+
+def test_unknown_method_raises():
+    with pytest.raises(ValueError):
+        Binner(255, method="kmeans")

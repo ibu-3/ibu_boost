@@ -1,10 +1,14 @@
 """
-Quantile-based feature binner for Screening Boosted Trees.
+Feature binner for Screening Boosted Trees.
 
 Features with at most `num_bins` distinct values get one bin per value (cut
 points at midpoints between consecutive values). Higher-cardinality features
-are split into at most `num_bins` equal-frequency bins using percentile cut
-points. Bins are stored as int32 indices in [0, actual_bins-1].
+are split into at most `num_bins` equal-count bins over their distinct values
+(``method="greedy"``, the default, LightGBM-style: a value frequent enough to
+fill a bin gets its own, cuts sit between distinct values), or with plain
+percentile cut points (``method="quantile"``, the pre-0.6 behaviour, which
+loses bins when values repeat). Bins are stored as int32 indices in
+[0, actual_bins-1].
 
 NaN (missing) values are mapped to the sentinel MISSING_BIN = -1.
 Down-stream code uses MISSING_BIN to separate missing samples for
@@ -24,6 +28,35 @@ import numpy as np
 MISSING_BIN: int = -1
 
 
+def _greedy_cuts(valid: np.ndarray, max_bins: int) -> np.ndarray:
+    """Equal-count cut points over *distinct* values (LightGBM-style).
+
+    Percentile cuts collapse when a value repeats a lot (``np.unique`` of the
+    percentiles), so a feature with heavy ties can end up with far fewer than
+    ``max_bins`` bins.  Here a value whose count reaches the mean bin size gets
+    a bin of its own and the remaining values share the remaining bins in
+    equal-count groups; cuts sit at midpoints between consecutive distinct
+    values.  Returns at most ``max_bins - 1`` sorted cut points.
+    """
+    vals, cnts = np.unique(valid, return_counts=True)
+    n = cnts.sum()
+    big = cnts >= n / max_bins
+    rest = cnts * ~big
+    excl = np.cumsum(rest) - rest            # non-big count strictly before each value
+    seg = np.cumsum(big)                      # changes at every big value
+    K = len(vals) + 1
+    m = max(rest.sum() / max(max_bins - int(big.sum()), 1), 1.0)
+    idx = np.arange(len(vals))
+    while True:
+        gid = np.where(big, -(idx + 1), seg * K + np.floor(excl / m))
+        cut_after = gid[:-1] != gid[1:]
+        if cut_after.sum() <= max_bins - 1:
+            break
+        m *= 1.05
+    i = np.flatnonzero(cut_after)
+    return (vals[i] + vals[i + 1]) / 2.0
+
+
 class Binner:
     """Fit quantile bin edges on training data; transform to int32 bin indices.
 
@@ -36,8 +69,11 @@ class Binner:
         Maximum number of bins per feature (default 255, like LightGBM).
     """
 
-    def __init__(self, num_bins: int = 255):
+    def __init__(self, num_bins: int = 255, method: str = "greedy"):
+        if method not in ("greedy", "quantile"):
+            raise ValueError(f"method must be 'greedy' or 'quantile', got {method!r}")
         self.num_bins = num_bins
+        self.method = method
         self.bin_edges_: list[np.ndarray] = []  # per feature, shape (k+1,) for k bins
         self.n_features_: int = 0
 
@@ -60,9 +96,11 @@ class Binner:
                 # (Taking unique percentiles as edges would merge the top two
                 # values into one bin and make binary features unsplittable.)
                 cuts = (uniq[:-1] + uniq[1:]) / 2.0
-            else:
+            elif self.method == "quantile":
                 cuts = np.unique(np.percentile(valid, interior_q))
                 cuts = cuts[cuts > lo]  # a cut at the minimum would leave bin 0 empty
+            else:
+                cuts = _greedy_cuts(valid, self.num_bins)
             # edges = [lo, *cuts, hi]; bin b covers [edges[b], edges[b+1]),
             # matching searchsorted(cuts, x, side="right") in transform().
             edges = np.concatenate([[lo], cuts, [hi]])
