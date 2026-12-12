@@ -253,6 +253,18 @@ datasets, a fixed c=2 lowers test loss by ~3% on average vs. no screening
 default transfers across dataset sizes. Details:
 [`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md) (Japanese).
 
+### 35 tabular datasets (Grinsztajn et al. 2022, v0.5.0)
+
+| | defaults: mean rank / wins | tuned (20 random configs): mean rank / wins |
+|---|---|---|
+| SBT leaf-wise (+ subsampling when tuned) | **1.89 / 16** | 2.49 / 10 |
+| LightGBM | 2.20 / 9 | **1.71 / 19** |
+| XGBoost | 3.11 / 7 | 2.74 / 6 |
+
+With library defaults SBT leaf-wise ranks first (20–14 head-to-head vs
+LightGBM); tuned, LightGBM wins (SBT 12–20, median gap −0.0002 AUC/R²).
+Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
+
 ## Key features
 
 - **Absolute split rejection**: `max(ρ) == 0` → node becomes a leaf
@@ -293,6 +305,13 @@ ScreeningBooster(
     tree_type       = "oblivious",  # or "non_oblivious"
     objective       = "regression", # or "binary"
     device          = "cpu",        # or "cuda"
+    # v0.5.0, non_oblivious only:
+    growth          = "depthwise",  # or "leafwise" (best-first, LightGBM-style)
+    max_leaves      = 31,           # leafwise leaf budget
+    shrinkage       = 0.0,          # James-Stein: child = parent + max(0, 1-k/x)*(child-parent)
+    subsample       = 1.0,          # row fraction per tree
+    colsample_bytree = 1.0,         # feature fraction per tree
+    early_stopping_rounds = None,   # uses eval_set; model truncated to best_iteration_
 )
 ```
 
@@ -306,12 +325,9 @@ These are unresolved and are the natural next directions.
    across dataset sizes. There is no evidence yet that it improves accuracy
    on large data.
 
-2. **Speed at scale.** On 100k–2M rows accuracy stays on par with
-   LightGBM / XGBoost (Higgs 0.8064 vs 0.8066 AUC; covertype 0.9467 vs
-   0.9494 after v0.3.1 fixed the gradient normalisation — unweighted
-   centring of g changed the split ranking under heterogeneous hessians), but
-   training is 4–45× slower than XGBoost on GPU. Histogram subtraction and
-   GPU-side sample routing are the next steps
+2. **Speed at scale.** v0.4.0 added histogram subtraction and GPU-side
+   sample routing (covertype on GPU: 65.7 s → 10.7 s, identical
+   predictions). On small data per-round Python overhead still dominates
    ([`REPORT_large.md`](benchmarks/REPORT_large.md), Japanese).
 
 3. **Learned threshold.** Implemented as `params="auto"` (v0.3.0): since the
@@ -322,6 +338,11 @@ These are unresolved and are the natural next directions.
    gets most of the benefit of a 9-fit grid search on small/noisy data, but
    loses to fixed c=2 on large data (20% of rows go to validation), so it
    is not the default.
+
+4. **Beating tuned LightGBM.** Tuned vs tuned, SBT is 12–20 against
+   LightGBM; the largest losses are on interaction-heavy data (nyc-taxi,
+   covertype). Whether the threshold interacts badly with early stopping or
+   the larger search space dilutes a 20-config search is not yet separated.
 
 Contributions, criticism, and counter-experiments are all welcome.
 

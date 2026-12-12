@@ -84,6 +84,18 @@ class ScreeningTree:
         Maximum quantile bins per feature (passed to Binner).
     params : ScreeningParams or None
         Screening scalars. None → ScreeningParams() defaults.
+    growth : {"depthwise", "leafwise"}
+        depthwise: split every node whose best split passes screening, level
+        by level, up to max_depth. leafwise: best-first — repeatedly split
+        the leaf with the largest loss reduction among accepted splits, up to
+        ``max_leaves`` leaves (and max_depth); screening is the stopping rule.
+    max_leaves : int
+        Leaf budget for growth="leafwise".
+    shrinkage : float
+        k ≥ 0. Soft screening: every split's effect is shrunk by
+        w = max(0, 1 − k / x), x = its screened statistic (≈ χ²₁ under the
+        null), i.e. child value = parent value + w · (child − parent),
+        applied top-down (positive-part James–Stein). 0 = off.
     """
 
     def __init__(
@@ -93,7 +105,15 @@ class ScreeningTree:
         num_bins: int = 255,
         params: Optional[ScreeningParams] = None,
         device: str = "cpu",
+        growth: str = "depthwise",
+        max_leaves: int = 31,
+        shrinkage: float = 0.0,
     ):
+        if growth not in ("depthwise", "leafwise"):
+            raise ValueError(f"growth must be 'depthwise' or 'leafwise', got {growth!r}")
+        self.growth = growth
+        self.max_leaves = max_leaves
+        self.shrinkage = shrinkage
         self.max_depth = max_depth
         self.min_samples_leaf = min_samples_leaf
         self.num_bins = num_bins
@@ -108,6 +128,7 @@ class ScreeningTree:
         self._h_gpu = None   # pre-loaded CUDA tensor (float32 raw hessians)
         self._y_gpu = None   # pre-loaded CUDA tensor (float32 targets, standalone)
         self._mode: str = "standalone"   # "standalone" | "boosting"
+        self._feature_map = None         # column subsampling: local -> original
 
     # ------------------------------------------------------------------ #
     # Public fit interfaces                                                #
@@ -155,6 +176,7 @@ class ScreeningTree:
         X_gpu=None,
         g_gpu=None,
         h_gpu=None,
+        feature_map=None,
     ) -> "ScreeningTree":
         """Boosting mode: g/h supplied externally; leaf = −G/(H+λ).
 
@@ -168,6 +190,9 @@ class ScreeningTree:
         X_gpu   : optional pre-loaded GPU tensor for X_binned (skips re-upload).
         g_gpu   : optional pre-loaded GPU tensor for g (skips per-round upload).
         h_gpu   : optional pre-loaded GPU tensor for h.
+        feature_map: optional int array; column j of X_binned / X_gpu is
+                  original feature feature_map[j] (column subsampling).
+                  Splits are stored with original feature indices.
         """
         if g_gpu is None:
             g = np.asarray(g, dtype=np.float32)
@@ -185,6 +210,7 @@ class ScreeningTree:
             self._binner = Binner(self.num_bins)
             X_binned = self._binner.fit_transform(X).astype(np.int32)
 
+        self._feature_map = None if feature_map is None else np.asarray(feature_map, np.int64)
         if self._device == "cuda":
             import torch
             g = g_gpu if g_gpu is not None else torch.from_numpy(g).cuda()
@@ -302,35 +328,27 @@ class ScreeningTree:
                 split_found=False,
             ))
 
-        level = [root]
-        raw, raw_pos = None, {}           # raw [3, K, F, B] hist of splittable nodes
-        while level:
-            lo = level[0].node_id                 # a level's ids are contiguous
-            S = node_sums(lo, len(level))         # rows: n, G, H, Σg²/h, Σg²
-            cand = []
-            for nd in level:
-                n, G, H = S[0, nd.node_id - lo], S[1, nd.node_id - lo], S[2, nd.node_id - lo]
+        def splittable(nd):
+            return nd.depth < self.max_depth and nd.n_samples >= 2 * msl
+
+        def set_leaf_values(nodes):
+            """Sums for nodes with contiguous ids -> n_samples, leaf_value; [5, K]."""
+            S = node_sums(nodes[0].node_id, len(nodes))   # rows: n, G, H, Σg²/h, Σg²
+            for k, nd in enumerate(nodes):
+                n, G, H = S[0, k], S[1, k], S[2, k]
                 nd.n_samples = int(round(n))
                 nd.leaf_value = (float(-G / (H + lam)) if boosting
                                  else float(self._y_offset + G / max(n, 1.0)))
-                if nd.depth >= self.max_depth or nd.n_samples < 2 * msl:
-                    nd.is_leaf = True
-                    leaf_diag(nd)
-                else:
-                    cand.append(nd)
-            if not cand:
-                break
+            return S
 
-            if raw is None:                               # root
-                raw = build_hist(np.array([0], np.int64), 1)
-                raw_pos = {0: 0}
-            sel = [raw_pos[nd.node_id] for nd in cand]
-            if sel != list(range(raw.shape[1])):
-                raw = raw[:, sel]
+        def stack(parts):
+            return torch.stack(parts, 1) if cuda else np.stack(parts, 1)
+
+        def evaluate(cand, Scols, raw):
+            """Best screened split of each node in ``cand`` (raw: [3, K, F, B],
+            Scols: [5, K] sums in cand order). Appends diagnostics."""
             K = len(cand)
-            ids = [nd.node_id - lo for nd in cand]
-            nk, Gk, Hk, Qk, GGk = (S[j, ids] for j in range(5))
-
+            nk, Gk, Hk, Qk, GGk = Scols
             # per-node affine normalisation: g' = a (g − c), h' = b h
             if boosting:
                 hm = Hk / nk + 1e-8
@@ -390,8 +408,7 @@ class ScreeningTree:
                 nl_h = (np.cumsum(rC[ar, bf], axis=1)[ar, bb]
                         + Cm[ar, bf] * (dd_h == 0))
 
-            # ---- apply splits (host) ------------------------------------
-            next_level, pairs = [], []
+            results = []
             for i, nd in enumerate(cand):
                 rho_flat = (np.asarray(rho_full[i]).ravel() if rho_full is not None
                             else np.array([float(rho_h[i])]))
@@ -407,32 +424,41 @@ class ScreeningTree:
                     split_found=bool(acc_h[i]),
                 ))
                 n_l = int(round(float(nl_h[i]))); n_r = nd.n_samples - n_l
-                if not acc_h[i] or n_l < msl or n_r < msl:
-                    nd.is_leaf = True
-                    continue
-                nd.split_feature = int(feat_h[i])
-                nd.split_bin = int(bin_h[i])
-                nd.split_threshold = self._binner.threshold(nd.split_feature, nd.split_bin)
-                nd.default_dir = int(dd_h[i])
-                nd.split_gain = float(gain_h[i])
-                L = _Node(len(self._nodes), nd.depth + 1, n_samples=n_l)
-                R = _Node(len(self._nodes) + 1, nd.depth + 1, n_samples=n_r)
-                nd.left_child, nd.right_child = L.node_id, R.node_id
-                self._nodes += [L, R]
-                parent += [nd.node_id, nd.node_id]
-                next_level += [L, R]
-                pairs.append((i, L, R))
-            if not pairs:
-                break
+                results.append({
+                    "ok": bool(acc_h[i]) and n_l >= msl and n_r >= msl,
+                    "feat": int(feat_h[i]), "bin": int(bin_h[i]), "dd": int(dd_h[i]),
+                    "gain": float(gain_h[i]), "n_l": n_l, "n_r": n_r,
+                    # loss reduction on the raw gradient scale (x · s² / mean h),
+                    # comparable across nodes — the leaf-wise priority
+                    "prio": float(gain_h[i]) * float(b[i]) / float(a[i]) ** 2,
+                })
+            return results
 
-            # ---- route rows ----------------------------------------------
+        fmap = getattr(self, "_feature_map", None)
+        local_feat = {}
+
+        def apply_split(nd, r):
+            local_feat[nd.node_id] = r["feat"]
+            nd.split_feature = r["feat"] if fmap is None else int(fmap[r["feat"]])
+            nd.split_bin = r["bin"]
+            nd.split_threshold = self._binner.threshold(nd.split_feature, nd.split_bin)
+            nd.default_dir = r["dd"]
+            nd.split_gain = r["gain"]
+            L = _Node(len(self._nodes), nd.depth + 1, n_samples=r["n_l"])
+            R = _Node(len(self._nodes) + 1, nd.depth + 1, n_samples=r["n_r"])
+            nd.left_child, nd.right_child = L.node_id, R.node_id
+            self._nodes += [L, R]
+            parent.extend([nd.node_id, nd.node_id])
+            return L, R
+
+        def route(split_nodes):
+            nonlocal leaf_of
             M = len(self._nodes)
             feat_of = np.zeros(M, np.int64); bin_of = np.zeros(M, np.int64)
-            dd_of = np.zeros(M, bool); left_of = np.full(M, -1, np.int64)
-            for _, L, _R in pairs:
-                p = self._nodes[parent[L.node_id]]
-                feat_of[p.node_id] = p.split_feature; bin_of[p.node_id] = p.split_bin
-                dd_of[p.node_id] = p.default_dir == 1; left_of[p.node_id] = L.node_id
+            dd_of = np.zeros(M, np.int64); left_of = np.full(M, -1, np.int64)
+            for p in split_nodes:
+                feat_of[p.node_id] = local_feat[p.node_id]; bin_of[p.node_id] = p.split_bin
+                dd_of[p.node_id] = int(p.default_dir == 1); left_of[p.node_id] = p.left_child
             if cuda:
                 tab = torch.from_numpy(np.stack([left_of, feat_of, bin_of, dd_of])).to(dev)
                 lt, ft, bt, dt = tab[:, leaf_of]
@@ -441,38 +467,113 @@ class ScreeningTree:
                 leaf_of = torch.where(lt >= 0, lt + right.long(), leaf_of)
             else:
                 rows = np.flatnonzero(left_of[leaf_of] >= 0)
-                lo = leaf_of[rows]
-                x = X[rows, feat_of[lo]]
-                right = (x > bin_of[lo]) | ((x < 0) & dd_of[lo])
-                leaf_of[rows] = left_of[lo] + right
+                lo_ = leaf_of[rows]
+                x = X[rows, feat_of[lo_]]
+                right = (x > bin_of[lo_]) | ((x < 0) & (dd_of[lo_] > 0))
+                leaf_of[rows] = left_of[lo_] + right
 
-            # ---- histograms for the next level: smaller child + subtraction
-            splittable = {nd.node_id for nd in next_level
-                          if nd.depth < self.max_depth and nd.n_samples >= 2 * msl}
-            slot_of = np.full(M, -1, np.int64)
-            jobs = []
-            for i, L, R in pairs:
-                if L.node_id in splittable or R.node_id in splittable:
-                    small, large = (L, R) if L.n_samples <= R.n_samples else (R, L)
-                    slot_of[small.node_id] = len(jobs)
-                    jobs.append((i, small, large))
-            if jobs:
-                small_raw = build_hist(slot_of, len(jobs))
-                parts, raw_pos = [], {}
-                for j, (i, small, large) in enumerate(jobs):
-                    for nd, part in ((small, small_raw[:, j]), (large, raw[:, i] - small_raw[:, j])):
-                        if nd.node_id in splittable:
-                            raw_pos[nd.node_id] = len(parts)
-                            parts.append(part)
-                raw = torch.stack(parts, 1) if cuda else np.stack(parts, 1)
-                empty = raw[2] < 0.5
-                raw[0][empty] = 0.0; raw[1][empty] = 0.0; raw[2][empty] = 0.0
-            else:
-                raw, raw_pos = None, {}
-            level = next_level
+        def child_hists(jobs):
+            """jobs: (parent raw [3, F, B], smaller child, larger child) ->
+            {node_id: raw [3, F, B]} for both children (subtraction trick)."""
+            slot_of = np.full(len(self._nodes), -1, np.int64)
+            for j, (_, small, _) in enumerate(jobs):
+                slot_of[small.node_id] = j
+            small_raw = build_hist(slot_of, len(jobs))
+            out = {}
+            for j, (praw, small, large) in enumerate(jobs):
+                s_ = small_raw[:, j]
+                l_ = praw - s_
+                empty = l_[2] < 0.5
+                l_[0][empty] = 0.0; l_[1][empty] = 0.0; l_[2][empty] = 0.0
+                out[small.node_id], out[large.node_id] = s_, l_
+            return out
+
+        def order(L, R):
+            return (L, R) if L.n_samples <= R.n_samples else (R, L)
+
+        raw_of = {0: build_hist(np.array([0], np.int64), 1)[:, 0]}
+        if self.growth == "depthwise":
+            level = [root]
+            while level:
+                S = set_leaf_values(level)            # a level's ids are contiguous
+                cand, cols = [], []
+                for k, nd in enumerate(level):
+                    if splittable(nd):
+                        cand.append(nd); cols.append(k)
+                    else:
+                        nd.is_leaf = True; leaf_diag(nd)
+                if not cand:
+                    break
+                res = evaluate(cand, S[:, cols], stack([raw_of[nd.node_id] for nd in cand]))
+                split, next_level = [], []
+                for nd, r in zip(cand, res):
+                    if not r["ok"]:
+                        nd.is_leaf = True
+                        continue
+                    L, R = apply_split(nd, r)
+                    split.append((nd, L, R)); next_level += [L, R]
+                if not split:
+                    break
+                route([nd for nd, _, _ in split])
+                jobs = [(raw_of[nd.node_id], *order(L, R)) for nd, L, R in split
+                        if splittable(L) or splittable(R)]
+                raw_of = child_hists(jobs) if jobs else {}
+                level = next_level
+        else:
+            # Best-first: always split the leaf with the largest loss
+            # reduction among those whose split passes screening; stop at
+            # max_leaves or when no leaf has an accepted split.
+            frontier = {}
+
+            def consider(nodes, S):
+                cand, cols = [], []
+                for k, nd in enumerate(nodes):
+                    if splittable(nd):
+                        cand.append(nd); cols.append(k)
+                    else:
+                        nd.is_leaf = True; leaf_diag(nd)
+                if not cand:
+                    return
+                res = evaluate(cand, S[:, cols], stack([raw_of[nd.node_id] for nd in cand]))
+                for nd, r in zip(cand, res):
+                    if r["ok"]:
+                        frontier[nd.node_id] = (nd, r)
+                    else:
+                        nd.is_leaf = True
+
+            consider([root], set_leaf_values([root]))
+            n_leaves = 1
+            while frontier and n_leaves < self.max_leaves:
+                nd, r = frontier.pop(max(frontier, key=lambda k: frontier[k][1]["prio"]))
+                L, R = apply_split(nd, r)
+                n_leaves += 1
+                route([nd])
+                S = set_leaf_values([L, R])
+                if splittable(L) or splittable(R):
+                    raw_of.update(child_hists([(raw_of[nd.node_id], *order(L, R))]))
+                raw_of.pop(nd.node_id, None)
+                consider([L, R], S)
+            unsplit = set(frontier)
+            for nd, _ in frontier.values():
+                nd.is_leaf = True
+            for d in self._diagnostics.nodes:          # accepted but never expanded
+                if d.node_id in unsplit:
+                    d.split_found = False
 
         self._parent = np.asarray(parent, dtype=np.int64)
         self._train_leaf_of = leaf_of      # NumPy, or CUDA tensor in cuda mode
+        if self.shrinkage > 0:
+            self._apply_shrinkage(self.shrinkage)
+
+    def _apply_shrinkage(self, k: float) -> None:
+        """Shrink each split's effect by max(0, 1 − k/x), top-down."""
+        raw = [nd.leaf_value for nd in self._nodes]      # ids == list positions here
+        for nd in self._nodes[1:]:                       # parents come first (BFS ids)
+            p = self._nodes[self._parent[nd.node_id]]
+            x = p.split_gain
+            w = max(0.0, 1.0 - k / x) if x > 0 else 0.0
+            nd.leaf_value = p.leaf_value + w * (raw[nd.node_id] - raw[p.node_id])
+        self._arrays = None
 
     # ------------------------------------------------------------------ #
     # Predict                                                              #
@@ -519,6 +620,25 @@ class ScreeningTree:
             # Binner treats NaN/±Inf as missing → default direction.
             missing = ~np.isfinite(x)
             go_right = np.where(missing, ddir[nd], x >= thr[nd])
+            node[active] = np.where(go_right, right[nd], left[nd])
+            active = ~leaf[node]
+        return val[node]
+
+    def predict_binned(self, X_binned: np.ndarray) -> np.ndarray:
+        """Predict from already-binned features (same routing as training:
+        bin > split_bin -> right, missing bin -> default direction)."""
+        feat, _thr, left, right, ddir, leaf, val = self._node_arrays()
+        sbin = np.zeros(len(leaf), np.int64)
+        for nd in self._nodes:
+            if not nd.is_leaf:
+                sbin[nd.node_id] = nd.split_bin
+        node = np.zeros(len(X_binned), dtype=np.int64)
+        rows = np.arange(len(X_binned))
+        active = ~leaf[node]
+        while active.any():
+            r, nd = rows[active], node[active]
+            x = X_binned[r, feat[nd]]
+            go_right = np.where(x < 0, ddir[nd], x > sbin[nd])
             node[active] = np.where(go_right, right[nd], left[nd])
             active = ~leaf[node]
         return val[node]
