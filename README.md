@@ -59,6 +59,13 @@ print(model.mean_accept_rate())       # スクリーニングを通過した候�
 `params="auto"` にすると、検証データ（`fit(X, y, eval_set=(X_val, y_val))`、
 省略時は学習データの20%）を使って、ラウンドごとに閾値を学習します。
 
+v0.5.0 で追加したパラメータ（`tree_type="non_oblivious"` のみ）:
+
+- `growth="leafwise"`, `max_leaves=31`: LightGBM と同じ葉優先の成長
+- `shrinkage=k`: 子の値を `parent + w·(child − parent)`、`w = max(0, 1 − k/x)` で親に寄せる（James–Stein 型）
+- `subsample`, `colsample_bytree`: 木ごとの行・列のサブサンプリング
+- `early_stopping_rounds`: `eval_set` の損失で打ち切り、`best_iteration_` で切り詰め
+
 ## ベンチマーク
 
 条件はすべて共通で、`n_estimators=100, max_depth=6, lr=0.1, λ=1, min_samples_leaf=20`。
@@ -82,6 +89,18 @@ LightGBM / XGBoost とほぼ同じ精度です（Titanic の差は seed 間の�
 CPU と GPU の予測結果は一致します（`tests/test_triton_consistency.py` で確認）。
 学習全体の倍率がカーネル単体より小さいのは、サンプルの振り分けや葉の値の計算が
 まだ CPU 側の Python で動いているためです。
+
+**表形式データ35件（Grinsztajn et al. 2022、v0.5.0）**
+
+| | 既定値どうし: 平均順位 / 勝ち | 調整どうし: 平均順位 / 勝ち |
+|---|---|---|
+| SBT leaf-wise（調整時はサブサンプリングあり） | **1.89 / 16** | 2.49 / 10 |
+| LightGBM | 2.20 / 9 | **1.71 / 19** |
+| XGBoost | 3.11 / 7 | 2.74 / 6 |
+
+既定値どうしでは SBT がいちばん強く、調整（20設定のランダム探索）どうしでは LightGBM が勝ちます。
+調整後の LightGBM との差の中央値は −0.0002（12勝20敗）です。
+詳細は [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) にあります。
 
 ## 機能
 
@@ -136,13 +155,15 @@ CPU と GPU の予測結果は一致します（`tests/test_triton_consistency.p
    小さくノイズの多いデータでは、`min_gain_to_split` と同程度に過学習を抑え、
    しかも1つの既定値をデータの大きさに関係なく使えます。
    一方、大きなデータで精度を上げるという証拠はまだありません。
-2. **大規模データでの速度。** 10万〜200万件でも、精度は LightGBM / XGBoost とほぼ互角でした
-   （covertype のみ −0.7ポイント）。一方、学習時間は GPU 版でも XGBoost（GPU）の4〜45倍かかります。
-   ヒストグラムの引き算と、サンプルの振り分けの GPU 化が次の課題です
-   （[`REPORT_large.md`](benchmarks/REPORT_large.md)）。
+2. **大規模データでの速度。** v0.4.0 でヒストグラムの引き算と GPU 上でのサンプル振り分けを入れ、
+   covertype（GPU）は 65.7秒 → 10.7秒になりました（[`REPORT_large.md`](benchmarks/REPORT_large.md)）。
+   小さいデータでは、Python 側のオーバーヘッドがまだ大きいです。
 3. **閾値の学習。** `params="auto"` として実装しました（v0.3.0）。木を作り直さずに、切り詰めだけで
    各閾値を厳密に評価できます。1回の学習でグリッド探索の大半の効果を得られますが、大きなデータでは
    固定の c=2 のほうが良いので、既定にはしていません。
+4. **調整後に LightGBM に勝てるか。** 調整どうしでは、まだ 12勝20敗です。負けが大きいのは
+   細かい交互作用が効くデータ（nyc-taxi、covertype など）です。閾値と early stopping の相性が悪いのか、
+   探索空間が広すぎるのかは、まだ切り分けていません。
 
 ## 開発
 

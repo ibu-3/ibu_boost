@@ -206,36 +206,53 @@ def run_one(did, seed, model, mode, n_iter):
             "config": best_cfg, **scores(task, y[te], p)}
 
 
+LABELS = {"sbt": "SBT", "lgbm": "LightGBM", "xgb": "XGBoost", "sbt_lw": "SBT leaf-wise",
+          "sbt_ss": "SBT leaf-wise + subsampling"}
+
+
 def summarize(rows, mode):
     import collections
-    key = lambda r: "auc" if r["task"] == "clf" else "r2"
+    # with library defaults sbt_ss is the same model as sbt_lw (no subsampling), so drop it
+    models = [m for m in MODELS if not (mode == "default" and m == "sbt_ss")]
     by = collections.defaultdict(lambda: collections.defaultdict(list))
     meta = {}
     for r in rows:
         by[r["did"]][r["model"]].append(r)
         meta[r["did"]] = (r["name"], r["task"], r["n_train"], r["n_features"])
     lines = [f"## mode = {mode}", "",
-             "| dataset | task | n_train | F | metric | SBT | LightGBM | XGBoost | SBT leaf-wise | SBT leaf-wise + subsampling |",
-             "|---|---|---|---|---|---|---|---|---|---|"]
-    wins = collections.Counter(); ranks = collections.defaultdict(list)
+             "| dataset | task | n_train | F | metric | " + " | ".join(LABELS[m] for m in models) + " |",
+             "|---|---|---|---|---|" + "---|" * len(models)]
+    wins = collections.Counter(); ranks = collections.defaultdict(list); prim = []
     for did in sorted(by, key=lambda d: (meta[d][1], meta[d][0])):
         name, task, ntr, F = meta[did]
         for met in (["acc", "auc"] if task == "clf" else ["r2"]):
-            vals = {m: np.mean([r[met] for r in by[did][m]]) for m in MODELS if by[did][m]}
-            if len(vals) < len(MODELS):
+            vals = {m: np.mean([r[met] for r in by[did][m]]) for m in models if by[did][m]}
+            if len(vals) < len(models):
                 continue
             best = max(vals.values())
-            cells = [f"**{vals[m]:.4f}**" if vals[m] == best else f"{vals[m]:.4f}" for m in MODELS]
+            cells = [f"**{vals[m]:.4f}**" if vals[m] == best else f"{vals[m]:.4f}" for m in models]
             lines.append(f"| {name} | {task} | {ntr} | {F} | {met} | " + " | ".join(cells) + " |")
             if met == ("auc" if task == "clf" else "r2"):
-                order = sorted(MODELS, key=lambda m: -vals[m])
-                for i, m in enumerate(order):
-                    ranks[m].append(i + 1)
-                wins[order[0]] += 1
-    lines += ["", "Primary metric (AUC / R2): mean rank and number of datasets won", ""]
-    for m in MODELS:
+                prim.append(vals)
+                for m in models:   # average rank for ties
+                    better = sum(vals[o] > vals[m] for o in models)
+                    tied = sum(vals[o] == vals[m] for o in models)
+                    ranks[m].append(better + (tied + 1) / 2)
+                for m in models:
+                    if vals[m] == best:
+                        wins[m] += 1   # ties count as a win for each tied model
+    lines += ["", "Primary metric (AUC / R2): mean rank (ties averaged) and datasets won (ties shared)", ""]
+    for m in models:
         if ranks[m]:
             lines.append(f"- {m}: mean rank {np.mean(ranks[m]):.2f}, wins {wins[m]} / {len(ranks[m])}")
+    ref = "lgbm"
+    lines += ["", f"Head-to-head vs {ref} (win / loss / tie within 1e-4, median difference)", ""]
+    for m in models:
+        if m == ref:
+            continue
+        d = np.array([v[m] - v[ref] for v in prim])
+        lines.append(f"- {m}: {int((d > 1e-4).sum())} / {int((d < -1e-4).sum())} / "
+                     f"{int((abs(d) <= 1e-4).sum())}, median {np.median(d):+.4f}")
     return "\n".join(lines)
 
 
