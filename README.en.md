@@ -345,10 +345,11 @@ These are unresolved and are the natural next directions.
    loses to fixed c=2 on large data (20% of rows go to validation), so it
    is not the default.
 
-4. **Do screening and shrinkage help accuracy?** With matched bin counts SBT
-   ties tuned LightGBM (v0.6.0). The open question is whether the threshold
-   and James–Stein shrinkage contribute, isolated by refitting SBT on
-   LightGBM's tuned configs while varying only c and k.
+4. **Do screening and shrinkage help accuracy?** Partly answered (v0.6.0):
+   refitting SBT on LightGBM's tuned configs and varying only c and k, the
+   threshold c adds nothing (c=2 is significantly worse), while James–Stein
+   shrinkage k=2 helps slightly but significantly (19–8, +0.0003, p=0.04).
+   Screening is a safeguard for untuned use; the accuracy edge is shrinkage.
 
 Contributions, criticism, and counter-experiments are all welcome.
 
