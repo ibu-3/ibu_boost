@@ -105,12 +105,12 @@ def test_predict_binned_matches_predict(missing):
 def test_subsampling_runs_deterministic_and_maps_features(growth):
     X, y = _data()
     kw = dict(n_estimators=15, growth=growth, max_depth=64 if growth == "leafwise" else 6,
-              subsample=0.7, colsample_bytree=0.5, random_state=3)
+              subsample=0.7, colsample_bytree=0.5, random_state=3, learning_rate=0.1, shrinkage=0.0)
     a = ScreeningBooster(**kw).fit(X, y)
     b = ScreeningBooster(**kw).fit(X, y)
     np.testing.assert_array_equal(a.predict(X), b.predict(X))
-    full = ScreeningBooster(n_estimators=15, growth=growth,
-                            max_depth=64 if growth == "leafwise" else 6).fit(X, y)
+    full = ScreeningBooster(n_estimators=15, growth=growth, max_depth=64 if growth == "leafwise" else 6,
+                            learning_rate=0.1, shrinkage=0.0, subsample=1.0, colsample_bytree=1.0).fit(X, y)
     assert not np.allclose(a.predict(X), full.predict(X))
     for t in a.trees_:   # each tree splits on at most 3 of the 6 features
         feats = {nd.split_feature for nd in t._nodes if not nd.is_leaf}
@@ -120,7 +120,24 @@ def test_subsampling_runs_deterministic_and_maps_features(growth):
 
 
 def test_subsample_one_is_identity():
+    # subsample = colsample = 1 must take the no-subsampling path: identical to the
+    # oblivious-style legacy resolution (None -> 1.0), whatever random_state says
     X, y = _data()
-    a = ScreeningBooster(n_estimators=10).fit(X, y)
-    b = ScreeningBooster(n_estimators=10, subsample=1.0, colsample_bytree=1.0).fit(X, y)
+    kw = dict(n_estimators=10, growth="depthwise", shrinkage=0.0)
+    a = ScreeningBooster(subsample=1.0, colsample_bytree=1.0, random_state=0, **kw).fit(X, y)
+    b = ScreeningBooster(subsample=1.0, colsample_bytree=1.0, random_state=7, **kw).fit(X, y)
     np.testing.assert_array_equal(a.predict(X), b.predict(X))
+
+
+def test_v07_defaults_resolve_per_tree_type():
+    a = ScreeningBooster()
+    assert (a.n_estimators, a.learning_rate, a.growth, a.max_leaves, a.max_depth) == (1000, 0.03, "leafwise", 63, 64)
+    assert (a.shrinkage, a.subsample, a.colsample_bytree) == (4.0, 0.8, 0.8)
+    o = ScreeningBooster(tree_type="oblivious")
+    assert (o.growth, o.max_depth, o.shrinkage, o.subsample, o.colsample_bytree) == ("depthwise", 6, 0.0, 1.0, 1.0)
+
+
+def test_v07_default_threshold_is_c4():
+    from ibu_boost.screening_split import ScreeningParams
+    assert ScreeningBooster().params == ScreeningParams.from_threshold(4.0, gain_mode="chi2", lam=1.0)
+    assert ScreeningBooster(tree_type="oblivious").params == ScreeningParams.from_threshold(2.0, gain_mode="chi2", lam=1.0)

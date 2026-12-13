@@ -8,10 +8,11 @@ originally a Transformer attention primitive — into GBDT split selection.
 NumPy reference implementation plus Triton GPU kernels, with end-to-end
 numerical consistency tests.
 
-**This is a research prototype**, not a drop-in replacement for LightGBM or
-XGBoost. On the datasets tested so far it matches LightGBM within noise
-(California RMSE 0.4715 vs 0.4711, Adult AUC 0.9279 vs 0.9281; see
-[Benchmarks](#benchmarks) below). What it offers is a different way of asking the split-selection
+**This is a research prototype.** Its selling point is being strong
+*without tuning*: with no arguments (v0.7.0), on 17 held-out tabular
+datasets it out-ranks the CatBoost, LightGBM and XGBoost defaults and is
+statistically indistinguishable from a 20-config tuned LightGBM — at ~6×
+CatBoost's and ~200× LightGBM's training time. What it offers is a different way of asking the split-selection
 question: instead of picking the relatively best candidate, each candidate
 is scored by an absolute relevance value, and a node where all candidates
 fall below threshold becomes a leaf — no `min_gain_to_split` heuristic.
@@ -71,11 +72,7 @@ import numpy as np
 X, y = fetch_california_housing(return_X_y=True)
 X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=0)
 
-model = ScreeningBooster(
-    n_estimators=100, learning_rate=0.1, max_depth=6,
-    tree_type="oblivious",   # CatBoost-style symmetric splits
-    device="cuda",           # requires [triton] extra
-)
+model = ScreeningBooster()          # tuning-free defaults; device="cuda" for Triton
 model.fit(X_tr, y_tr.astype("float32"))
 preds = model.predict(X_te)
 rmse = float(np.sqrt(np.mean((y_te - preds) ** 2)))
@@ -253,7 +250,23 @@ datasets, a fixed c=2 lowers test loss by ~3% on average vs. no screening
 default transfers across dataset sizes. Details:
 [`REPORT_screening_value.md`](benchmarks/REPORT_screening_value.md) (Japanese).
 
-### 35 tabular datasets (Grinsztajn et al. 2022, v0.6.0)
+### Tuning-free defaults on 17 held-out datasets (v0.7.0)
+
+The default configuration was chosen on the other 18 datasets only; these
+17 were never looked at while choosing it.
+
+| SBT defaults vs | win / loss | mean diff | Wilcoxon p |
+|---|---|---|---|
+| CatBoost defaults | 12 / 5 | +0.0017 | 0.19 |
+| LightGBM defaults | 15 / 1 | +0.0052 | <0.001 |
+| XGBoost defaults | 17 / 0 | +0.0138 | <0.001 |
+| LightGBM tuned (20 configs, +5k validation rows) | 7 / 10 | −0.0047 | 0.21 |
+
+Mean rank among defaults: **SBT 1.41**, CatBoost 2.06, LightGBM 2.76,
+XGBoost 3.76. Not a significant win over CatBoost. Median fit time: SBT
+43 s, CatBoost 7 s, LightGBM 0.2 s.
+
+### 35 tabular datasets, tuned vs tuned (Grinsztajn et al. 2022, v0.6.0)
 
 Tuned with 20 random configs per model, the bin count (255 / 1023) included
 in every model's search:
@@ -301,22 +314,23 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
 ## Parameters
 
 ```python
+# v0.7.0 defaults (tree_type="non_oblivious"); None-valued ones resolve to the
+# pre-0.7 values (depth-wise, depth 6, c=2, no shrinkage/subsampling) for "oblivious"
 ScreeningBooster(
-    n_estimators    = 100,          # boosting rounds
-    learning_rate   = 0.1,
-    max_depth       = 6,
+    n_estimators    = 1000,         # boosting rounds
+    learning_rate   = 0.03,
+    max_depth       = None,         # 64 for leaf-wise growth, else 6
     min_samples_leaf = 20,
-    num_bins        = 255,          # quantile bins per feature
-    params          = ScreeningParams.from_threshold(2.0, gain_mode="chi2"),  # default
-    tree_type       = "oblivious",  # or "non_oblivious"
+    num_bins        = 255,          # greedy equal-count bins per feature
+    params          = None,         # chi2 screening, c=4 (c=2 for oblivious); or "auto"
+    tree_type       = "non_oblivious",  # or "oblivious"
     objective       = "regression", # or "binary"
     device          = "cpu",        # or "cuda"
-    # v0.5.0, non_oblivious only:
-    growth          = "depthwise",  # or "leafwise" (best-first, LightGBM-style)
-    max_leaves      = 31,           # leafwise leaf budget
-    shrinkage       = 0.0,          # James-Stein: child = parent + max(0, 1-k/x)*(child-parent)
-    subsample       = 1.0,          # row fraction per tree
-    colsample_bytree = 1.0,         # feature fraction per tree
+    growth          = None,         # "leafwise" (best-first) or "depthwise"
+    max_leaves      = 63,           # leafwise leaf budget
+    shrinkage       = None,         # James-Stein k=4: child = parent + max(0, 1-k/x)*(child-parent)
+    subsample       = None,         # 0.8: row fraction per tree
+    colsample_bytree = None,        # 0.8: feature fraction per tree
     early_stopping_rounds = None,   # uses eval_set; model truncated to best_iteration_
 )
 ```

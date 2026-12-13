@@ -39,7 +39,14 @@ CLF = [44089, 44120, 44121, 44122, 44123, 44125, 44126, 44128, 44129, 44130,
        45022, 45021, 45020, 45019, 45028, 45026]
 REG = [44132, 44133, 44134, 44136, 44137, 44138, 44139, 44140, 44141, 44142,
        44143, 44144, 44145, 44146, 44147, 44148, 45032, 45033, 45034]
-MODELS = ("sbt", "lgbm", "xgb", "sbt_lw", "sbt_ss", "sbt_ssb", "lgbm_b", "xgb_b")
+# Fixed before any default-tuning experiment (2026-12-13): defaults may be developed on
+# DEV only; claims about defaults are made on HOLDOUT.
+DEV = CLF[0::2] + REG[0::2]
+HOLDOUT = CLF[1::2] + REG[1::2]
+MODELS = ("sbt", "lgbm", "xgb", "sbt_lw", "sbt_ss", "sbt_ssb", "lgbm_b", "xgb_b", "cat", "sbt_auto")
+# sbt_auto: the tuning-free SBT preset, chosen on DEV only (13 candidates, 2026-12-13)
+SBT_AUTO = dict(n_estimators=1000, learning_rate=0.03, max_leaves=63, min_samples_leaf=20, lam=1.0,
+                c=4.0, shrinkage=4.0, subsample=0.8, colsample_bytree=0.8)
 # sbt_lw: growth="leafwise" (+ shrinkage in the search); sbt_ss: sbt_lw + row/column subsampling
 # *_b: the same search plus the number of bins (num_bins / max_bin in {255, 1023})
 MAX_ROUNDS, PATIENCE = 1000, 50
@@ -118,6 +125,16 @@ def sample_config(model: str, rng: np.random.Generator, first: bool) -> dict:
                 "c": float(rng.choice([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])),
                 "lam": lu(1e-2, 10.0),
                 "shrinkage": float(rng.choice([0.0, 0.0, 0.5, 1.0, 2.0, 4.0]))}
+    if model == "sbt_auto":
+        if first:
+            return dict(SBT_AUTO)
+        raise ValueError("sbt_auto is a fixed preset; use --mode default")
+    if model == "cat":
+        if first:
+            return {}
+        return {"learning_rate": lu(0.01, 0.3), "depth": int(rng.integers(2, 11)),
+                "l2_leaf_reg": lu(1.0, 10.0), "random_strength": lu(0.1, 10.0),
+                "bagging_temperature": float(rng.uniform(0.0, 1.0))}
     if model == "lgbm":
         if first:
             return {}
@@ -141,7 +158,7 @@ def sample_config(model: str, rng: np.random.Generator, first: bool) -> dict:
 def fit_predict(model, task, cfg, Xtr, ytr, Xva=None, yva=None, Xte=None, tuned=False):
     """Fit; return (val_loss or nan, test predictions [prob for clf])."""
     clf = task == "clf"
-    model = {"sbt_ssb": "sbt_ss", "lgbm_b": "lgbm", "xgb_b": "xgb"}.get(model, model)
+    model = {"sbt_ssb": "sbt_ss", "sbt_auto": "sbt_ss", "lgbm_b": "lgbm", "xgb_b": "xgb"}.get(model, model)
     if model in ("sbt", "sbt_lw", "sbt_ss"):
         from ibu_boost import ScreeningBooster
         from ibu_boost.screening_split import ScreeningParams
@@ -168,6 +185,18 @@ def fit_predict(model, task, cfg, Xtr, ytr, Xva=None, yva=None, Xte=None, tuned=
             vloss = float(list(m.best_score_["valid_0"].values())[0])
         else:
             m = Est(n_jobs=1, verbose=-1, **cfg).fit(Xtr, ytr); vloss = np.nan
+        p = m.predict_proba(Xte)[:, 1] if clf else m.predict(Xte)
+        return vloss, p
+    if model == "cat":
+        import catboost as cb
+        Est = cb.CatBoostClassifier if clf else cb.CatBoostRegressor
+        common = dict(thread_count=1, verbose=0, allow_writing_files=False, **cfg)
+        if tuned:
+            m = Est(iterations=MAX_ROUNDS, early_stopping_rounds=PATIENCE, **common)
+            m.fit(Xtr, ytr, eval_set=(Xva, yva))
+            vloss = float(list(m.get_best_score()["validation"].values())[0])
+        else:
+            m = Est(**common).fit(Xtr, ytr); vloss = np.nan
         p = m.predict_proba(Xte)[:, 1] if clf else m.predict(Xte)
         return vloss, p
     if model == "xgb":
@@ -215,7 +244,7 @@ def run_one(did, seed, model, mode, n_iter):
 
 LABELS = {"sbt": "SBT", "lgbm": "LightGBM", "xgb": "XGBoost", "sbt_lw": "SBT leaf-wise",
           "sbt_ss": "SBT leaf-wise + subsampling", "sbt_ssb": "SBT ss + bins",
-          "lgbm_b": "LightGBM + bins", "xgb_b": "XGBoost + bins"}
+          "lgbm_b": "LightGBM + bins", "xgb_b": "XGBoost + bins", "cat": "CatBoost", "sbt_auto": "SBT auto preset"}
 
 
 def summarize(rows, mode):
@@ -272,10 +301,11 @@ def main():
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--datasets", type=int, nargs="*", default=None)
+    ap.add_argument("--split", choices=["all", "dev", "holdout"], default="all")
     ap.add_argument("--models", nargs="*", default=list(MODELS))
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
-    dids = args.datasets or (CLF + REG)
+    dids = args.datasets or {"all": CLF + REG, "dev": DEV, "holdout": HOLDOUT}[args.split]
 
     ok = []
     for did in dids:   # download / cache serially first

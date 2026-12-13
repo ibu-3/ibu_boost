@@ -6,7 +6,9 @@
 **スクリーニング変換**を、GBDT の分割選択に持ち込んだ実験的な実装です。
 NumPy による参照実装と、Triton による GPU カーネルの2本立てです。
 
-研究用のプロトタイプであり、LightGBM / XGBoost の代わりになるものではありません。
+研究用のプロトタイプです。売りは**調整なしで強い**ことで、既定値のままで、表形式データの評価用データセット（17件）では
+CatBoost / LightGBM / XGBoost の既定値より平均順位が上で、20通り調整した LightGBM と統計的に区別できない精度が出ます（v0.7.0）。
+ただし学習は CatBoost の約6倍、LightGBM の約200倍遅いです。
 
 ## アイデア
 
@@ -42,26 +44,23 @@ pip install "ibu-boost[triton]"  # GPU 版（CUDA。Windows では triton-window
 ```python
 from ibu_boost import ScreeningBooster
 
-model = ScreeningBooster(
-    n_estimators=100, learning_rate=0.1, max_depth=6,
-    tree_type="oblivious",    # または "non_oblivious"
-    objective="regression",   # または "binary"
-    device="cuda",            # または "cpu"
-)
+model = ScreeningBooster()                      # 回帰。二値分類は objective="binary"
 model.fit(X_train, y_train)
 pred = model.predict(X_test)          # 二値分類なら predict_proba()
 print(model.mean_accept_rate())       # スクリーニングを通過した候補の割合
 ```
 
-主なパラメータ: `min_samples_leaf=20`, `num_bins=255`,
-`params=ScreeningParams.from_threshold(2.0, gain_mode="chi2")`（既定）。
-閾値を強めたいとき（小さくノイズの多いデータ）は c を 4〜8 にします。
+**既定値（v0.7.0）**: 葉優先で葉63枚までの木を1000本、学習率 0.03、スクリーニング閾値 c=4、
+James–Stein 縮小 k=4、行・列のサブサンプリング 0.8。35件のベンチマークの半分（開発用）だけで選び、
+残り半分（評価用）で確かめた設定です。早期打ち切りなしで1000本育てても過学習しないのは、閾値のおかげです。
+`tree_type="oblivious"` のときは v0.6 までの既定値（深さ6の depth-wise、c=2、縮小・サブサンプリングなし）になります。
+`device="cuda"` で GPU（Triton）を使います。
 `params="auto"` にすると、検証データ（`fit(X, y, eval_set=(X_val, y_val))`、
 省略時は学習データの20%）を使って、ラウンドごとに閾値を学習します。
 
-v0.5.0 で追加したパラメータ（`tree_type="non_oblivious"` のみ）:
+個別に変えられるパラメータ（`tree_type="non_oblivious"` のみ）:
 
-- `growth="leafwise"`, `max_leaves=31`: LightGBM と同じ葉優先の成長
+- `growth="leafwise"`, `max_leaves=63`: LightGBM と同じ葉優先の成長（`"depthwise"` も可）
 - `shrinkage=k`: 子の値を `parent + w·(child − parent)`、`w = max(0, 1 − k/x)` で親に寄せる（James–Stein 型）
 - `subsample`, `colsample_bytree`: 木ごとの行・列のサブサンプリング
 - `early_stopping_rounds`: `eval_set` の損失で打ち切り、`best_iteration_` で切り詰め
@@ -90,20 +89,24 @@ CPU と GPU の予測結果は一致します（`tests/test_triton_consistency.p
 学習全体の倍率がカーネル単体より小さいのは、サンプルの振り分けや葉の値の計算が
 まだ CPU 側の Python で動いているためです。
 
-**表形式データ35件（Grinsztajn et al. 2022、v0.6.0）**
+**調整なしの比較（評価用データ17件、v0.7.0）**
 
-調整は各モデル20設定のランダム探索で、ビン数（255 / 1023）も探索に含めています。
+既定値の設定は開発用の18件だけで選び、この17件は選ぶあいだ一度も使っていません。
 
-| | 調整どうし: 平均順位 | 対 LightGBM（勝ち / 負け） |
-|---|---|---|
-| SBT leaf-wise + サブサンプリング | **2.77** | 17 / 12（p=0.68） |
-| LightGBM | 2.89 | — |
-| XGBoost | 4.26 | 6 / 24 |
+| SBT の既定値と比べた相手 | 勝ち / 負け | 差の平均 | Wilcoxon p |
+|---|---|---|---|
+| CatBoost 既定値 | 12 / 5 | +0.0017 | 0.19 |
+| LightGBM 既定値 | 15 / 1 | +0.0052 | <0.001 |
+| XGBoost 既定値 | 17 / 0 | +0.0138 | <0.001 |
+| LightGBM を20設定で調整（検証データ5千件も使用） | 7 / 10 | −0.0047 | 0.21 |
 
-ビン数をそろえると、SBT と LightGBM は統計的に区別できません（差の平均 −0.0003）。XGBoost には有意に勝ち越します。
-既定値どうしでも SBT leaf-wise が平均順位1位です（LightGBM に 16勝16敗）。
-v0.5.0 で調整後に負けていた分は、主にビン分割の欠陥（同じ値が多い特徴量でビンが減る）が原因で、v0.6.0 で直しました。
-ただし計算時間は LightGBM の約40倍かかります。詳細は [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) にあります。
+平均順位（既定値の4モデル中）: **SBT 1.41**、CatBoost 2.06、LightGBM 2.76、XGBoost 3.76。
+CatBoost に勝ったとまでは言えません（p=0.19）。1回の学習時間の中央値は SBT 43秒、CatBoost 7秒、LightGBM 0.2秒です。
+
+**調整どうしの比較（35件、v0.6.0）**: ビン数も探索に含めると、SBT は LightGBM と統計的に区別できず（17勝12敗、p=0.68）、
+XGBoost には勝ち越します（25勝8敗、p=0.02）。
+
+詳細は [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) にあります。
 
 ## 機能
 

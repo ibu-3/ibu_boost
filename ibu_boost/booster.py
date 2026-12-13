@@ -40,14 +40,28 @@ class ScreeningBooster:
     """Gradient boosting regression/classification using ScreeningTree or
     ObliviousTree as the base learner.
 
+    Defaults (v0.7.0, "tuning-free")
+    --------------------------------
+    With no arguments the booster uses a preset chosen on half of a
+    35-dataset tabular benchmark and validated on the other half
+    (benchmarks/REPORT_tabular.md): 1000 leaf-wise trees of up to 63 leaves,
+    learning rate 0.03, chi2 screening threshold c = 4, James-Stein
+    shrinkage k = 4, row / column subsampling 0.8. On the held-out datasets
+    it ranks first among library defaults (CatBoost, LightGBM, XGBoost) and
+    is statistically indistinguishable from a 20-config tuned LightGBM.
+    Without early stopping the screening threshold is what keeps 1000
+    rounds from overfitting. Parameters left as None resolve to this preset
+    for tree_type="non_oblivious" and to the pre-0.7 values (depth-wise,
+    depth 6, c = 2, no shrinkage / subsampling) for tree_type="oblivious".
+
     Parameters
     ----------
     n_estimators : int
-        Number of boosting rounds.
+        Number of boosting rounds (default 1000).
     learning_rate : float
-        Shrinkage applied to each tree's output.
-    max_depth : int
-        Max depth per tree.
+        Shrinkage applied to each tree's output (default 0.03).
+    max_depth : int or None
+        Max depth per tree (None: 64 for leaf-wise growth, else 6).
     min_samples_leaf : int
         Min samples per leaf.
     num_bins : int
@@ -95,9 +109,9 @@ class ScreeningBooster:
 
     def __init__(
         self,
-        n_estimators: int = 100,
-        learning_rate: float = 0.1,
-        max_depth: int = 6,
+        n_estimators: int = 1000,
+        learning_rate: float = 0.03,
+        max_depth: Optional[int] = None,
         min_samples_leaf: int = 20,
         num_bins: int = 255,
         params=None,   # ScreeningParams | None (default) | "auto"
@@ -109,12 +123,24 @@ class ScreeningBooster:
         random_state: int = 0,
         auto_window: int = 10,
         early_stopping_rounds: Optional[int] = None,
-        growth: Literal["depthwise", "leafwise"] = "depthwise",
-        max_leaves: int = 31,
-        shrinkage: float = 0.0,
-        subsample: float = 1.0,
-        colsample_bytree: float = 1.0,
+        growth: Optional[Literal["depthwise", "leafwise"]] = None,
+        max_leaves: int = 63,
+        shrinkage: Optional[float] = None,
+        subsample: Optional[float] = None,
+        colsample_bytree: Optional[float] = None,
     ):
+        # None -> the v0.7 tuning-free preset for ordinary trees, pre-0.7 values for oblivious
+        preset = tree_type == "non_oblivious"
+        if growth is None:
+            growth = "leafwise" if preset else "depthwise"
+        if max_depth is None:
+            max_depth = 64 if growth == "leafwise" else 6
+        if shrinkage is None:
+            shrinkage = 4.0 if preset else 0.0
+        if subsample is None:
+            subsample = 0.8 if preset else 1.0
+        if colsample_bytree is None:
+            colsample_bytree = 0.8 if preset else 1.0
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -138,7 +164,8 @@ class ScreeningBooster:
             # grow without a threshold; each round is pruned to the chosen c
             params = ScreeningParams.from_threshold(0.0, gain_mode="chi2", lam=1.0)
         elif params is None:
-            params = ScreeningParams.from_threshold(2.0, gain_mode="chi2", lam=1.0)
+            # v0.7: c = 4 with the tuning-free preset (1000 rounds, no early stopping)
+            params = ScreeningParams.from_threshold(4.0 if preset else 2.0, gain_mode="chi2", lam=1.0)
         self.params = params
         self.auto_grid = tuple(auto_grid) if auto_grid is not None else self.AUTO_GRID
         self.validation_fraction = validation_fraction

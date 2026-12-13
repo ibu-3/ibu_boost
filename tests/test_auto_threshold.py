@@ -11,6 +11,10 @@ from ibu_boost import ScreeningBooster, ScreeningParams
 from ibu_boost.oblivious_tree import ObliviousTree
 from ibu_boost.tree import ScreeningTree
 
+# pre-0.7 defaults: these tests exercise mechanisms, not the tuning-free preset
+LEGACY = dict(learning_rate=0.1, growth="depthwise", shrinkage=0.0, subsample=1.0, colsample_bytree=1.0)
+
+
 
 def _data(n=3000, seed=0, missing=False):
     rng = np.random.default_rng(seed)
@@ -49,7 +53,7 @@ def test_auto_runs_and_records_thresholds(tree_type, objective):
     X, y = _data()
     if objective == "binary":
         y = (y > np.median(y)).astype(np.float32)
-    m = ScreeningBooster(n_estimators=15, params="auto", tree_type=tree_type,
+    m = ScreeningBooster(n_estimators=15, params="auto", tree_type=tree_type, **LEGACY,
                          objective=objective).fit(X, y)
     assert len(m.thresholds_) == 15 == len(m.trees_) == len(m.best_thresholds_)
     assert all(c in m.auto_grid for c in m.best_thresholds_)
@@ -60,7 +64,7 @@ def test_auto_runs_and_records_thresholds(tree_type, objective):
 
 def test_auto_uses_eval_set():
     X, y = _data()
-    m = ScreeningBooster(n_estimators=5, params="auto").fit(X[:2000], y[:2000],
+    m = ScreeningBooster(n_estimators=5, params="auto", **LEGACY).fit(X[:2000], y[:2000],
                                                              eval_set=(X[2000:], y[2000:]))
     assert len(m.thresholds_) == 5
 
@@ -71,7 +75,7 @@ def test_auto_pure_noise_rejects_everything():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(3000, 5))
     y = rng.normal(size=3000).astype(np.float32)
-    m = ScreeningBooster(n_estimators=40, params="auto").fit(X, y)
+    m = ScreeningBooster(n_estimators=40, params="auto", **LEGACY).fit(X, y)
     assert m.thresholds_[-1] > 100            # threshold has risen far above 2
     assert sum(t.n_leaves == 1 for t in m.trees_[-20:]) >= 18
 
@@ -85,7 +89,7 @@ def test_auto_does_not_stall_on_clean_signal():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(2000, 4))
     y = (X[:, 0] + np.sin(2 * X[:, 1]) + rng.normal(0, 0.3, 2000)).astype(np.float32)
-    m = ScreeningBooster(n_estimators=40, params="auto").fit(X, y)
+    m = ScreeningBooster(n_estimators=40, params="auto", **LEGACY).fit(X, y)
     assert all(t.n_leaves > 1 for t in m.trees_[:30])
 
 
