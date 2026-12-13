@@ -419,3 +419,92 @@ def screening_split_numpy(
         "grad_sw": grad_sw,
         "grad_sr": grad_sr,
     }
+
+
+def best_split_numpy(
+    hist_G: np.ndarray,          # [K, F, B] float32 (normalised)
+    hist_H: np.ndarray,
+    params: ScreeningParams,
+    G_miss: np.ndarray,          # [K, F] float32
+    H_miss: np.ndarray,
+    hist_C: np.ndarray,          # [K, F, B] float32 counts
+    C_miss: np.ndarray,          # [K, F]
+    min_child: int,
+) -> dict:
+    """screening_split_numpy restricted to what tree growth needs — the best
+    candidate per node and the positive rho values — with the same float32
+    arithmetic, so bit-identical selections, but far fewer [K, F, B]
+    temporaries: no gradient / default-direction outputs, a single gain when
+    the nodes have no missing values (both directions are then the same
+    numbers), and rho evaluated only near the acceptance threshold.
+
+    Returns best_feat, best_bin, best_gain, best_rho, accepted_mask,
+    best_default_dir (per node) and rho_pos: per node, the rho values > 0
+    in (feature, bin) order.
+    """
+    K, F, B = hist_G.shape
+    tau, lam = params.tau(), params.lam
+    f32 = np.float32
+    G_total = hist_G.sum(axis=2, keepdims=True)
+    H_total = hist_H.sum(axis=2, keepdims=True)
+    G_L = np.cumsum(hist_G, axis=2); H_L = np.cumsum(hist_H, axis=2)
+    G_R = G_total - G_L; H_R = H_total - H_L
+    parent = (G_total ** 2) / (H_total + lam)
+    has_miss = bool(np.any(C_miss > 0.5)) or bool(np.any(G_miss != 0)) or bool(np.any(H_miss != 0))
+    if has_miss:
+        Gm = G_miss[:, :, None]; Hm = H_miss[:, :, None]
+        gain_A = (G_L + Gm) ** 2 / (H_L + Hm + lam) + G_R ** 2 / (H_R + lam) - parent
+        gain_B = G_L ** 2 / (H_L + lam) + (G_R + Gm) ** 2 / (H_R + Hm + lam) - parent
+    else:   # G_L + 0 == G_L exactly: gain_A and gain_B would be identical
+        gain_A = G_L ** 2 / (H_L + lam) + G_R ** 2 / (H_R + lam) - parent
+        gain_B = gain_A
+    if min_child > 0:
+        C_total = hist_C.sum(axis=2, keepdims=True)
+        C_L = np.cumsum(hist_C, axis=2)
+        C_R = C_total - C_L
+        if has_miss:
+            Cm = C_miss[:, :, None]
+            gain_A[~((C_L + Cm >= min_child) & (C_R >= min_child))] = -np.inf
+            gain_B[~((C_L >= min_child) & (C_R + Cm >= min_child))] = -np.inf
+        else:
+            gain_A[~((C_L >= min_child) & (C_R >= min_child))] = -np.inf
+    raw_gain = np.maximum(gain_A, gain_B) if has_miss else gain_A
+    raw_gain[..., -1] = -np.inf
+    key = raw_gain if params.gain_mode == "chi2" else raw_gain / np.maximum(H_total, 1.0)
+    key[np.isnan(key) | (key == np.inf)] = -np.inf   # never chosen (as reference)
+    flat = key.reshape(K, F * B)
+    best_flat = flat.argmax(axis=1)
+    ar = np.arange(K)
+    best_feat = (best_flat // B).astype(np.int32)
+    best_bin = (best_flat % B).astype(np.int32)
+    kbest = flat[ar, best_flat]
+
+    # rho = (1 - r e^{-ng/tau})^2 is > 0 only where ng > tau ln r = t; evaluate
+    # it (same expression as the reference) on a superset of those candidates.
+    log_r = params.log_r()
+    t = tau * log_r
+    rho_pos, best_rho = [], np.zeros(K, f32)
+    for k in range(K):
+        fk = flat[k]
+        idx = np.flatnonzero(fk > 0.5 * t) if t > 0 else np.flatnonzero(fk > 0)
+        ng = fk[idx]
+        q = np.exp(np.minimum(log_r - ng / tau, 50.0))
+        rho = np.square(np.maximum(1.0 - q, 0.0))
+        pos = rho > 0.0
+        rho_pos.append(rho[pos])
+        j = np.searchsorted(idx, best_flat[k])
+        if j < len(idx) and idx[j] == best_flat[k]:
+            best_rho[k] = rho[j]
+    if has_miss:
+        bA = gain_A.reshape(K, F * B)[ar, best_flat]
+        bB = gain_B.reshape(K, F * B)[ar, best_flat]
+        dd = ((bB > bA) & (best_bin < B - 1)).astype(np.int8)
+    else:
+        dd = np.zeros(K, np.int8)
+    return {
+        "best_feat": best_feat, "best_bin": best_bin,
+        "best_gain": np.maximum(kbest, 0.0).astype(f32),
+        "best_rho": best_rho, "accepted_mask": best_rho > 0.0,
+        "best_default_dir": dd,
+        "rho_pos": rho_pos,
+    }
