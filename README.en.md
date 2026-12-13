@@ -12,8 +12,8 @@ GPU kernels, with end-to-end numerical consistency tests.
 *without tuning*: with no arguments (v0.7.0), on 17 held-out tabular
 datasets it out-ranks the CatBoost, LightGBM and XGBoost defaults and is
 statistically indistinguishable from a 20-config tuned LightGBM. Median
-fit time is 3.8 s — below CatBoost's defaults (6.5 s), far above
-LightGBM's (0.2 s) (v0.8.0). What it offers is a different way of asking the split-selection
+fit time is 1.35 s with every library's default threading — below
+CatBoost (2.6 s), above LightGBM (0.33 s) and XGBoost (0.17 s) (v0.9.0). What it offers is a different way of asking the split-selection
 question: instead of picking the relatively best candidate, each candidate
 is scored by an absolute relevance value, and a node where all candidates
 fall below threshold becomes a leaf — no `min_gain_to_split` heuristic.
@@ -264,9 +264,10 @@ The default configuration was chosen on the other 18 datasets only; these
 | LightGBM tuned (20 configs, +5k validation rows) | 7 / 10 | −0.0047 | 0.21 |
 
 Mean rank among defaults: **SBT 1.41**, CatBoost 2.06, LightGBM 2.76,
-XGBoost 3.76. Not a significant win over CatBoost. Median fit time (v0.8.0,
-same conditions): SBT 3.8 s, CatBoost 6.5 s, LightGBM 0.2 s (SBT was 43 s
-in v0.7.0).
+XGBoost 3.76. Not a significant win over CatBoost. Median fit time
+(v0.9.0): single-threaded SBT 2.1 s, CatBoost 6.5 s, LightGBM 0.2 s; with
+default threading SBT 1.35 s, CatBoost 2.6 s, LightGBM 0.33 s, XGBoost
+0.17 s (SBT was 43 s in v0.7.0).
 
 ### 35 tabular datasets, tuned vs tuned (Grinsztajn et al. 2022, v0.6.0)
 
@@ -311,7 +312,9 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
   requires no kernel changes.
 - **numba CPU kernels**: histogram build, split search, the whole
   leaf-wise tree growth and prediction are compiled
-  (`IBU_BOOST_NO_NUMBA=1` falls back to the NumPy reference).
+  (`IBU_BOOST_NO_NUMBA=1` falls back to the NumPy reference). `n_jobs`
+  splits features across threads (default: 1, 4 or 8 by histogram size);
+  the model does not depend on it.
 - **Triton GPU kernels**: fused histogram scatter + screening
   transform; batched multi-node dispatch; full GPU pipeline with
   `X`, `g`, `h` pre-loaded and on-device gradient normalisation.
@@ -393,6 +396,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.3.1: Hessian-consistent gradient normalisation (split ranking = XGBoost gain) | ✅ |
 | v0.7.0: Tuning-free defaults, chosen on DEV, validated on 17 held-out datasets | ✅ |
 | v0.8.0: numba CPU kernels — default fit 43 s → 3.8 s median, accuracy unchanged | ✅ |
+| v0.9.0: leaner split search, no subsample copies, `n_jobs` threads — 2.1 s single-thread, 1.35 s default | ✅ |
 
 ## License
 
