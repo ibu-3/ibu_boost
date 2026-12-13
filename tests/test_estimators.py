@@ -23,7 +23,15 @@ def _data(n=600, f=6, seed=0):
     return X, y
 
 
-@parametrize_with_checks([ScreeningRegressor(**FAST), ScreeningClassifier(**FAST)])
+_XFAIL = {
+    # rows, not weights, are binned, subsampled and counted for
+    # min_samples_leaf (as in LightGBM), so weight 2 != a duplicated row
+    "check_sample_weight_equivalence_on_dense_data": "weights scale g/h; binning and row sampling count rows",
+}
+
+
+@parametrize_with_checks([ScreeningRegressor(**FAST), ScreeningClassifier(**FAST)],
+                         expected_failed_checks=lambda est: _XFAIL)
 def test_sklearn_compatible(estimator, check):
     check(estimator)
 
@@ -185,3 +193,53 @@ def test_feature_importances_estimator_and_select_from_model():
     y3 = np.digitize(X[:, 1], [-0.5, 0.5])
     mc = ScreeningClassifier(**FAST).fit(X, y3)
     assert mc.feature_importances_.argmax() == 1
+
+
+# ------------------------------------------------------------- sample_weight
+def test_sample_weight_ones_and_scale_invariance():
+    X, y = _data()
+    base = ScreeningBooster(**FAST).fit(X, y).predict(X)
+    ones = ScreeningBooster(**FAST).fit(X, y, sample_weight=np.ones(len(y))).predict(X)
+    np.testing.assert_allclose(ones, base, rtol=1e-5, atol=1e-5)
+    # scaling all weights changes nothing material (chi2 screening is scale-free)
+    two = ScreeningBooster(**FAST).fit(X, y, sample_weight=np.full(len(y), 2.0)).predict(X)
+    assert np.corrcoef(two, base)[0, 1] > 0.99
+
+
+def test_sample_weight_shifts_fit_towards_heavy_rows():
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(2000, 3))
+    grp = X[:, 2] > 0
+    y = np.where(grp, 1.0, -1.0) * X[:, 0] + 0.1 * rng.normal(size=2000)   # opposite slopes
+    Xc = X[:, :2]                                                           # group hidden
+    w = np.where(grp, 10.0, 0.1)
+    m = ScreeningBooster(**FAST).fit(Xc, y, sample_weight=w)
+    p = m.predict(Xc)
+    err_heavy = np.mean((p[grp] - y[grp]) ** 2); err_light = np.mean((p[~grp] - y[~grp]) ** 2)
+    assert err_heavy < 0.5 * err_light
+
+
+def test_zero_weight_rows_are_ignored_by_initial_score():
+    X, y = _data()
+    w = np.ones(len(y)); w[:100] = 0.0
+    y2 = y.copy(); y2[:100] = 1e3                    # outliers with zero weight
+    m = ScreeningBooster(**FAST).fit(X, y2, sample_weight=w)
+    assert abs(m.base_score_ - y[100:].mean()) < 1e-4
+    assert np.abs(m.predict(X[100:]) - y[100:]).mean() < 1.0
+
+
+def test_classifier_sample_weight_and_multiclass():
+    rng = np.random.default_rng(6)
+    X = rng.normal(size=(1200, 4))
+    y = np.digitize(X[:, 0] + 1.5 * rng.normal(size=1200), [-0.5, 0.5])   # overlapping classes
+    w = np.where(y == 2, 5.0, 1.0)
+    a = ScreeningClassifier(**FAST).fit(X, y).predict_proba(X)[:, 2].mean()
+    b = ScreeningClassifier(**FAST).fit(X, y, sample_weight=w).predict_proba(X)[:, 2].mean()
+    assert b > a + 0.05                               # up-weighted class predicted more
+
+
+@pytest.mark.parametrize("bad", [np.ones(10), -np.ones(600), np.full(600, np.nan), np.zeros(600)])
+def test_sample_weight_validation(bad):
+    X, y = _data()
+    with pytest.raises(ValueError):
+        ScreeningBooster(**FAST).fit(X, y, sample_weight=bad)

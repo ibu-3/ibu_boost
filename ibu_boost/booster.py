@@ -245,9 +245,15 @@ class ScreeningBooster:
     # Fit                                                                  #
     # ------------------------------------------------------------------ #
 
-    def fit(self, X: np.ndarray, y: np.ndarray, eval_set=None) -> "ScreeningBooster":
-        """eval_set: optional (X_val, y_val); used to choose the threshold each
-        round when params="auto" (otherwise ignored)."""
+    def fit(self, X: np.ndarray, y: np.ndarray, eval_set=None,
+            sample_weight=None) -> "ScreeningBooster":
+        """eval_set: optional (X_val, y_val) for early stopping and
+        params="auto" (its loss is unweighted).
+
+        sample_weight: optional non-negative per-row weights. Gradients and
+        hessians are multiplied by them (as in XGBoost / LightGBM), and the
+        initial score is the weighted mean / class prior. min_samples_leaf
+        still counts rows; bins are fitted on the rows with positive weight."""
         X, self.feature_names_in_ = _as_matrix(X)
         self.n_features_in_ = X.shape[1]
         y = np.asarray(y, dtype=np.float32).ravel()
@@ -255,6 +261,18 @@ class ScreeningBooster:
             raise ValueError(f"X has {len(X)} rows but y has {len(y)}")
         if not np.isfinite(y).all():
             raise ValueError("y contains NaN or infinity")
+        w = None
+        if sample_weight is not None:
+            w = np.asarray(sample_weight, dtype=np.float64)
+            if w.ndim == 0:
+                w = np.full(len(y), float(w))
+            w = w.ravel()
+            if len(w) != len(y):
+                raise ValueError(f"sample_weight has {len(w)} entries but X has {len(y)} rows")
+            if not np.isfinite(w).all() or (w < 0).any():
+                raise ValueError("sample_weight must be finite and non-negative")
+            if w.sum() <= 0:
+                raise ValueError("sample_weight sums to zero")
 
         X_val = y_val = None
         if eval_set is not None:
@@ -265,13 +283,15 @@ class ScreeningBooster:
             n_val = max(1, int(round(self.validation_fraction * len(X))))
             vi, ti = perm[:n_val], perm[n_val:]
             X_val, y_val, X, y = X[vi], y[vi], X[ti], y[ti]
+            if w is not None:
+                w = w[ti]
 
         K = 1
         if self.objective == "regression":
-            self.base_score_ = float(np.mean(y))
+            self.base_score_ = float(np.average(y, weights=w))
             y_pred = np.full(len(y), self.base_score_, dtype=np.float32)
         elif self.objective == "binary":
-            p_mean = float(np.clip(np.mean(y), 1e-6, 1 - 1e-6))
+            p_mean = float(np.clip(np.average(y, weights=w), 1e-6, 1 - 1e-6))
             self.base_score_ = float(np.log(p_mean / (1.0 - p_mean)))
             y_pred = np.full(len(y), self.base_score_, dtype=np.float32)
         elif self.objective == "multiclass":
@@ -284,7 +304,8 @@ class ScreeningBooster:
                 raise NotImplementedError("params='auto' is not supported with objective='multiclass'")
             if self.device == "cuda" and self.tree_type == "non_oblivious":
                 raise NotImplementedError("objective='multiclass' runs on device='cpu' for ordinary trees")
-            prior = np.clip(np.bincount(y.astype(np.int64), minlength=K) / len(y), 1e-6, None)
+            cnt = np.bincount(y.astype(np.int64), weights=w, minlength=K)
+            prior = np.clip(cnt / cnt.sum(), 1e-6, None)
             logp = np.log(prior)
             self.base_score_ = (logp - logp.mean()).astype(np.float64)
             y_pred = np.tile(self.base_score_.astype(np.float32), (len(y), 1))
@@ -296,7 +317,8 @@ class ScreeningBooster:
 
         # Fit binner and bin X once; reuse every round.
         self._binner = Binner(self.num_bins)
-        self._binner.fit(X)
+        self._binner.fit(X if (w is None or (w > 0).all()) else X[w > 0])
+        w32 = None if w is None else w.astype(np.float32)
         X_binned = self._binner.transform(X).astype(np.int32)
 
         # For CUDA: pre-load X_binned to GPU once; reuse across all rounds.
@@ -324,6 +346,8 @@ class ScreeningBooster:
         if gpu_loop:
             import torch
             y_t = torch.from_numpy(y).cuda()
+            if w is not None:
+                w_t = torch.from_numpy(w.astype(np.float32)).cuda()
             y_pred_t = torch.from_numpy(y_pred).cuda()
 
         # CPU leaf-wise growth with numba: trees read rows / columns of the
@@ -344,8 +368,12 @@ class ScreeningBooster:
             if gpu_loop:
                 G = H = None
                 g_gpu, h_gpu = self._gradients_torch(y_t, y_pred_t)
+                if w is not None:
+                    g_gpu = g_gpu * w_t; h_gpu = h_gpu * w_t
             else:
                 G, H = self._gradients(y, y_pred)       # [N], or [K, N] for multiclass
+                if w is not None:
+                    G = (G * w32).astype(np.float32); H = (H * w32).astype(np.float32)
 
             # one row / column draw per round, shared by the round's K trees
             rows, cols = self._draw_subsample(rng_sub, *X_binned.shape)

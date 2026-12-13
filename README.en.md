@@ -323,6 +323,8 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
 - **scikit-learn API**: `ScreeningRegressor` / `ScreeningClassifier`
   (pass `check_estimator`), pandas DataFrame input (numeric, bool and
   nullable columns; `feature_names_in_`).
+- **Sample weights**: `fit(X, y, sample_weight=w)` scales gradients and
+  hessians (as in XGBoost / LightGBM); `min_samples_leaf` still counts rows.
 - **Feature importances**: `feature_importances_` (total screened,
   standardised split gain, normalised) and `feature_importance("split")`.
 - **Screening diagnostics**: `model.mean_accept_rate()` reports the

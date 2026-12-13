@@ -161,11 +161,15 @@ class _ScreeningEstimator(_Base):
         kw = {k: getattr(self, k) for k in _BOOSTER_ARGS}
         return ScreeningBooster(objective=objective or self._objective, **kw)
 
-    def _fit_booster(self, X, y, eval_set, objective=None):
+    def _fit_booster(self, X, y, eval_set, objective=None, sample_weight=None):
         if eval_set is not None:
             Xv, _ = _validate(self, eval_set[0], reset=False) if _HAVE_SKLEARN else (eval_set[0], None)
             eval_set = (Xv, eval_set[1])
-        self.booster_ = self._new_booster(objective).fit(X, y, eval_set=eval_set)
+        if sample_weight is not None and _HAVE_SKLEARN:
+            from sklearn.utils.validation import _check_sample_weight
+            sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float64)
+        self.booster_ = self._new_booster(objective).fit(X, y, eval_set=eval_set,
+                                                         sample_weight=sample_weight)
         if not _HAVE_SKLEARN:          # sklearn's validate_data sets these itself
             self.n_features_in_ = self.booster_.n_features_in_
             if self.booster_.feature_names_in_ is not None:
@@ -219,15 +223,16 @@ class ScreeningRegressor(_RegMixin, _ScreeningEstimator):
     """Screening Boosted Trees regressor (squared error), scikit-learn API.
 
     Parameters are those of ScreeningBooster (without ``objective``); the
-    defaults are the tuning-free preset. ``fit(X, y, eval_set=None)``;
+    defaults are the tuning-free preset. ``fit(X, y, sample_weight=None,
+    eval_set=None)``;
     ``eval_set=(X_val, y_val)`` enables ``early_stopping_rounds`` and is
     required by nothing else."""
 
     _objective = "regression"
 
-    def fit(self, X, y, eval_set=None):
+    def fit(self, X, y, sample_weight=None, eval_set=None):
         X, y = _validate(self, X, y, y_numeric=True)
-        return self._fit_booster(X, y, eval_set)
+        return self._fit_booster(X, y, eval_set, sample_weight=sample_weight)
 
     def predict(self, X) -> np.ndarray:
         return self._raw(X)
@@ -244,7 +249,7 @@ class ScreeningClassifier(_ClfMixin, _ScreeningEstimator):
 
     _objective = "binary"
 
-    def fit(self, X, y, eval_set=None):
+    def fit(self, X, y, sample_weight=None, eval_set=None):
         X, y = _validate(self, X, y)
         if _HAVE_SKLEARN:
             from sklearn.utils.multiclass import check_classification_targets
@@ -266,7 +271,7 @@ class ScreeningClassifier(_ClfMixin, _ScreeningEstimator):
                 raise ValueError(f"eval_set y has labels not in the training data: {np.unique(yv[unknown])[:5]}")
             eval_set = (eval_set[0], np.searchsorted(self.classes_, yv).astype(np.float32))
         objective = "binary" if len(self.classes_) == 2 else "multiclass"
-        return self._fit_booster(X, enc.astype(np.float32), eval_set, objective)
+        return self._fit_booster(X, enc.astype(np.float32), eval_set, objective, sample_weight)
 
     def decision_function(self, X) -> np.ndarray:
         return self._raw(X)

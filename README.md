@@ -127,6 +127,7 @@ XGBoost には勝ち越します（25勝8敗、p=0.02）。
 - **欠損値**: 欠損を左右どちらへ送るかを分割ごとに学習（XGBoost と同じ方式）
 - **目的関数**: 回帰（MSE）、二値分類（log-loss）、多クラス分類（softmax。1ラウンドにクラスごとに1本）
 - **scikit-learn 互換**: `ScreeningRegressor` / `ScreeningClassifier`。pandas の DataFrame 入力（数値・bool・欠損ありの整数/小数列）
+- **サンプルの重み**: `fit(X, y, sample_weight=w)`。勾配とヘシアンに重みを掛ける（XGBoost / LightGBM と同じ）
 - **特徴量重要度**: `feature_importances_`（スクリーニングにかけた標準化 gain の合計を正規化）、`feature_importance("split")`（分割回数）
 - **診断**: `mean_accept_rate()` で、スクリーニングが効きすぎていないか・効いていないかを確認できる
 - **`ScreeningParamSearch`**: `(s_w, s_r)` を K-fold のグリッドサーチで調整する
