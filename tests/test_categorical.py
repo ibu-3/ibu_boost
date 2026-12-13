@@ -101,3 +101,22 @@ def test_sklearn_pipeline_with_strings():
     df["city"] = df["city"].astype(object)
     s = cross_val_score(ScreeningRegressor(**FAST), df, y, cv=3)
     assert s.mean() > 0.85
+
+
+def test_hybrid_codes_for_few_levels_target_stats_for_many():
+    rng = np.random.default_rng(7)
+    n = 3000
+    few = rng.choice(["b", "a", "c"], n)
+    many = rng.integers(0, 200, n).astype(str)
+    df = pd.DataFrame({"few": pd.Categorical(few, categories=["c", "a", "b"]), "many": many})
+    y = rng.normal(size=n)
+    e = CategoricalEncoder([0, 1], 2)
+    E = e.fit_transform(df, y)
+    assert [t["mode"] for t in e.tables_] == ["codes", "target"]
+    assert E.shape[1] == 1 + 2                                   # code | ts + freq
+    np.testing.assert_array_equal(E[:5, 0], [{"c": 0, "a": 1, "b": 2}[v] for v in few[:5]])
+    np.testing.assert_array_equal(e.column_source, [0, 1, 1])
+    new = pd.DataFrame({"few": pd.Categorical(["z", None]), "many": ["0", "zzz"]})
+    T = e.transform(new)
+    assert np.isnan(T[:, 0]).all()                               # unseen / missing level -> NaN
+    assert T[1, 1] == pytest.approx(e.prior_[0])                 # unseen -> prior
