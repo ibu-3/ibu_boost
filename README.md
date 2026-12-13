@@ -4,11 +4,11 @@
 
 論文 ["Screening Is Enough"](https://arxiv.org/abs/2604.01178)（Nakanishi 2026）の
 **スクリーニング変換**を、GBDT の分割選択に持ち込んだ実験的な実装です。
-NumPy による参照実装と、Triton による GPU カーネルの2本立てです。
+CPU は numba でコンパイルしたカーネル（numba がなければ NumPy の参照実装）、GPU は Triton カーネルで動きます。
 
 研究用のプロトタイプです。売りは**調整なしで強い**ことで、既定値のままで、表形式データの評価用データセット（17件）では
 CatBoost / LightGBM / XGBoost の既定値より平均順位が上で、20通り調整した LightGBM と統計的に区別できない精度が出ます（v0.7.0）。
-ただし学習は CatBoost の約6倍、LightGBM の約200倍遅いです。
+学習時間は1回あたり中央値 3.8秒で、CatBoost の既定値（6.5秒）より短く、LightGBM の既定値（0.2秒）よりはずっと長いです（v0.8.0）。
 
 ## アイデア
 
@@ -35,7 +35,7 @@ s         = 1 − exp(−x / τ)                         # [0, 1) に収める
 ## インストール
 
 ```bash
-pip install ibu-boost            # NumPy 版
+pip install ibu-boost            # CPU 版（numba）
 pip install "ibu-boost[triton]"  # GPU 版（CUDA。Windows では triton-windows が入る）
 ```
 
@@ -101,7 +101,8 @@ CPU と GPU の予測結果は一致します（`tests/test_triton_consistency.p
 | LightGBM を20設定で調整（検証データ5千件も使用） | 7 / 10 | −0.0047 | 0.21 |
 
 平均順位（既定値の4モデル中）: **SBT 1.41**、CatBoost 2.06、LightGBM 2.76、XGBoost 3.76。
-CatBoost に勝ったとまでは言えません（p=0.19）。1回の学習時間の中央値は SBT 43秒、CatBoost 7秒、LightGBM 0.2秒です。
+CatBoost に勝ったとまでは言えません（p=0.19）。1回の学習時間の中央値は SBT 3.8秒、CatBoost 6.5秒、LightGBM 0.2秒です
+（v0.8.0、同じ条件で測定。v0.7.0 では SBT 43秒でした）。
 
 **調整どうしの比較（35件、v0.6.0）**: ビン数も探索に含めると、SBT は LightGBM と統計的に区別できず（17勝12敗、p=0.68）、
 XGBoost には勝ち越します（25勝8敗、p=0.02）。
@@ -116,6 +117,7 @@ XGBoost には勝ち越します（25勝8敗、p=0.02）。
 - **目的関数**: 回帰（MSE）と二値分類（log-loss）
 - **診断**: `mean_accept_rate()` で、スクリーニングが効きすぎていないか・効いていないかを確認できる
 - **`ScreeningParamSearch`**: `(s_w, s_r)` を K-fold のグリッドサーチで調整する
+- **numba CPU カーネル**: ヒストグラム作成・分割探索・木の成長・予測をコンパイルして実行する（`IBU_BOOST_NO_NUMBA=1` で NumPy 版）
 - **Triton GPU カーネル**: ヒストグラム作成とスクリーニングを1つのカーネルで実行し、複数ノードをまとめて処理する
 
 ## これまでの経緯
@@ -152,6 +154,11 @@ XGBoost には勝ち越します（25勝8敗、p=0.02）。
   そのまま使い、`predict` もベクトル化しました。あわせてヒストグラムをバッチ単位でまとめて作り、
   GPU からの結果転送も1回にまとめました。California は 19.9秒 → **3.3秒**、Adult は 51秒 → **9.6秒**
   （CPU、通常の木）になり、精度は変わりません。
+- **v0.8.0: numba による高速化。** 既定設定（葉優先）では木1本の成長をまるごと numba でコンパイルし、
+  予測の木のたどりもコンパイルしました。評価用データ17件の学習時間の中央値は 43秒 → **3.8秒**
+  （約11倍、Bioresponse は 689秒 → 63秒）で、17件中15件で CatBoost の既定値より速くなりました。
+  分割探索を float32 から float64 にしたので予測は完全には一致しませんが、精度は変わりません
+  （17件中7件で上、10件で下、差の平均 −0.00001、p=0.75）。
 
 詳細は [`benchmarks/`](benchmarks/) 内の各 REPORT と [English README](README.en.md) を参照してください。
 
