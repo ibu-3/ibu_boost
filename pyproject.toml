@@ -34,6 +34,8 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24",
+    # compiled CPU kernels; without it the (slower) NumPy path is used
+    "numba>=0.59",
 ]
 
 [project.optional-dependencies]
