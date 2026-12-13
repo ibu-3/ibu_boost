@@ -6,6 +6,10 @@ import pytest
 
 from ibu_boost.binning import MISSING_BIN, Binner
 
+# pre-0.7 defaults: these tests exercise mechanisms, not the tuning-free preset
+LEGACY = dict(learning_rate=0.1, growth="depthwise", shrinkage=0.0, subsample=1.0, colsample_bytree=1.0)
+
+
 
 @pytest.mark.parametrize("values", [[0, 1], [1, 2, 3], [0, 1, 2, 3, 4, 5, 6]])
 def test_low_cardinality_one_bin_per_value(values):
@@ -26,7 +30,7 @@ def test_binary_feature_is_splittable_by_tree():
     rng = np.random.default_rng(0)
     X = rng.integers(0, 2, size=(4000, 3)).astype(np.float64)
     y = (X[:, 1] + rng.normal(0, 0.1, 4000)).astype(np.float32)
-    m = ScreeningBooster(n_estimators=20, max_depth=2).fit(X, y)
+    m = ScreeningBooster(n_estimators=20, max_depth=2, **LEGACY).fit(X, y)
     mse = float(np.mean((y - m.predict(X)) ** 2))
     assert mse < 0.05
 

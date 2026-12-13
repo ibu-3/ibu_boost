@@ -17,6 +17,10 @@ from ibu_boost import ScreeningBooster
 from ibu_boost.oblivious_tree import ObliviousTree
 from ibu_boost.tree import ScreeningTree
 
+# pre-0.7 defaults: these tests exercise mechanisms, not the tuning-free preset
+LEGACY = dict(learning_rate=0.1, growth="depthwise", shrinkage=0.0, subsample=1.0, colsample_bytree=1.0)
+
+
 
 def _discrete_data(seed=0, n=3000, with_missing=False):
     rng = np.random.default_rng(seed)
@@ -90,6 +94,6 @@ def test_train_predictions_match_predict(tree_type, with_missing, monkeypatch):
     for cls in (ScreeningTree, ObliviousTree):   # keep the state for the check
         monkeypatch.setattr(cls, "release_train_state", lambda self: None)
     X, y = _discrete_data(with_missing=with_missing)
-    m = ScreeningBooster(n_estimators=5, max_depth=5, tree_type=tree_type).fit(X, y)
+    m = ScreeningBooster(n_estimators=5, max_depth=5, tree_type=tree_type, **LEGACY).fit(X, y)
     for tree in m.trees_:
         np.testing.assert_array_equal(tree.train_predictions(len(X)), tree.predict(X))

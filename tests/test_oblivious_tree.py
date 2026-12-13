@@ -7,6 +7,10 @@ import pytest
 
 from ibu_boost import ObliviousTree, ScreeningBooster, ScreeningParams
 
+# pre-0.7 defaults: these tests exercise mechanisms, not the tuning-free preset
+LEGACY = dict(learning_rate=0.1, growth="depthwise", shrinkage=0.0, subsample=1.0, colsample_bytree=1.0)
+
+
 
 RNG = np.random.default_rng(42)
 
@@ -153,7 +157,7 @@ def test_booster_oblivious_regression():
 def test_booster_binary_classification():
     X, y = make_binary(n=800)
     model = ScreeningBooster(
-        n_estimators=30, learning_rate=0.1, max_depth=4,
+        n_estimators=30, max_depth=4, **LEGACY,
         objective="binary",
         params=ScreeningParams(s_w=-2.0, s_r=-6.0, lam=1.0),
     )
