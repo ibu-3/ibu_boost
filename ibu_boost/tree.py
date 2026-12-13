@@ -959,6 +959,16 @@ class ScreeningTree:
         vals = torch.from_numpy(self._resolved_leaf_values()).to(self._train_leaf_of.device)
         return vals[self._train_leaf_of]
 
+    def __getstate__(self):
+        """Pickle without caches (_arrays is rebuilt from _packed / _nodes on
+        first use) and without GPU tensors."""
+        st = self.__dict__.copy()
+        st["_arrays"] = None
+        for k in ("_X_gpu", "_g_gpu", "_h_gpu", "_y_gpu"):
+            if k in st:
+                st[k] = None
+        return st
+
     def release_train_state(self) -> None:
         """Drop the per-training-row routing (O(N) memory per tree); after
         this only predict() is available. Called by ScreeningBooster."""

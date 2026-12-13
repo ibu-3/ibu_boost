@@ -83,6 +83,14 @@ except ImportError:  # pragma: no cover - exercised only without sklearn
 _NO_Y = object()
 
 
+def _has_categorical(est, X) -> bool:
+    from .categorical import find_categorical
+    try:
+        return bool(find_categorical(X, getattr(est, "categorical_features", None)))
+    except (ValueError, TypeError, IndexError, AttributeError):
+        return False
+
+
 def _validate(est, X, y=_NO_Y, reset=True, y_numeric=False):
     """scikit-learn's standard input validation when sklearn is installed
     (messages, sparse / complex / empty input, feature_names_in_); else X
@@ -92,14 +100,19 @@ def _validate(est, X, y=_NO_Y, reset=True, y_numeric=False):
         raise ValueError(f"{type(est).__name__} requires y to be passed, but the target y is None")
     if not _HAVE_SKLEARN:
         return X, (y if fitting else None)
-    kw = dict(reset=reset, dtype=np.float64, ensure_min_samples=2 if fitting else 1)
+    cat = _has_categorical(est, X)
+    kw = dict(reset=reset, dtype=None if cat else np.float64,
+              ensure_min_samples=2 if fitting else 1)
     if fitting:
         kw.update(y=y, y_numeric=y_numeric)
+    fin = False if cat else "allow-nan"
     try:
         from sklearn.utils.validation import validate_data      # sklearn >= 1.6
-        out = validate_data(est, X, ensure_all_finite="allow-nan", **kw)
+        out = validate_data(est, X, ensure_all_finite=fin, **kw)
     except ImportError:                                          # older sklearn
-        out = est._validate_data(X, force_all_finite="allow-nan", **kw)
+        out = est._validate_data(X, force_all_finite=fin, **kw)
+    if cat:     # checks / bookkeeping only: the booster encodes the raw input
+        out = (X, out[1]) if fitting else X
     return out if fitting else (out, None)
 
 
@@ -134,6 +147,7 @@ class _ScreeningEstimator(_Base):
         subsample: Optional[float] = None,
         colsample_bytree: Optional[float] = None,
         n_jobs: Optional[int] = None,
+        categorical_features="auto",
     ):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
@@ -154,6 +168,7 @@ class _ScreeningEstimator(_Base):
         self.subsample = subsample
         self.colsample_bytree = colsample_bytree
         self.n_jobs = n_jobs
+        self.categorical_features = categorical_features
 
     # -- fitting ---------------------------------------------------------- #
 
@@ -161,11 +176,15 @@ class _ScreeningEstimator(_Base):
         kw = {k: getattr(self, k) for k in _BOOSTER_ARGS}
         return ScreeningBooster(objective=objective or self._objective, **kw)
 
-    def _fit_booster(self, X, y, eval_set, objective=None):
+    def _fit_booster(self, X, y, eval_set, objective=None, sample_weight=None):
         if eval_set is not None:
             Xv, _ = _validate(self, eval_set[0], reset=False) if _HAVE_SKLEARN else (eval_set[0], None)
             eval_set = (Xv, eval_set[1])
-        self.booster_ = self._new_booster(objective).fit(X, y, eval_set=eval_set)
+        if sample_weight is not None and _HAVE_SKLEARN:
+            from sklearn.utils.validation import _check_sample_weight
+            sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float64)
+        self.booster_ = self._new_booster(objective).fit(X, y, eval_set=eval_set,
+                                                         sample_weight=sample_weight)
         if not _HAVE_SKLEARN:          # sklearn's validate_data sets these itself
             self.n_features_in_ = self.booster_.n_features_in_
             if self.booster_.feature_names_in_ is not None:
@@ -194,6 +213,12 @@ class _ScreeningEstimator(_Base):
         self._check_fitted()
         return self.booster_.best_iteration_
 
+    def save(self, path) -> None:
+        """Write the fitted estimator to ``path`` (load with ibu_boost.load).
+        The file is a pickle: only load files you trust."""
+        from .persistence import save
+        save(self, path)
+
     @property
     def feature_importances_(self) -> np.ndarray:
         """Total screened split gain per feature, normalised to sum to 1
@@ -209,6 +234,9 @@ class _ScreeningEstimator(_Base):
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True          # NaN = missing, learned direction
+        if getattr(self, "categorical_features", None) is not None:
+            tags.input_tags.categorical = True    # encoded (ibu_boost.categorical)
+            tags.input_tags.string = True
         return tags
 
     def _more_tags(self):                         # scikit-learn < 1.6
@@ -219,15 +247,16 @@ class ScreeningRegressor(_RegMixin, _ScreeningEstimator):
     """Screening Boosted Trees regressor (squared error), scikit-learn API.
 
     Parameters are those of ScreeningBooster (without ``objective``); the
-    defaults are the tuning-free preset. ``fit(X, y, eval_set=None)``;
+    defaults are the tuning-free preset. ``fit(X, y, sample_weight=None,
+    eval_set=None)``;
     ``eval_set=(X_val, y_val)`` enables ``early_stopping_rounds`` and is
     required by nothing else."""
 
     _objective = "regression"
 
-    def fit(self, X, y, eval_set=None):
+    def fit(self, X, y, sample_weight=None, eval_set=None):
         X, y = _validate(self, X, y, y_numeric=True)
-        return self._fit_booster(X, y, eval_set)
+        return self._fit_booster(X, y, eval_set, sample_weight=sample_weight)
 
     def predict(self, X) -> np.ndarray:
         return self._raw(X)
@@ -244,7 +273,7 @@ class ScreeningClassifier(_ClfMixin, _ScreeningEstimator):
 
     _objective = "binary"
 
-    def fit(self, X, y, eval_set=None):
+    def fit(self, X, y, sample_weight=None, eval_set=None):
         X, y = _validate(self, X, y)
         if _HAVE_SKLEARN:
             from sklearn.utils.multiclass import check_classification_targets
@@ -266,7 +295,7 @@ class ScreeningClassifier(_ClfMixin, _ScreeningEstimator):
                 raise ValueError(f"eval_set y has labels not in the training data: {np.unique(yv[unknown])[:5]}")
             eval_set = (eval_set[0], np.searchsorted(self.classes_, yv).astype(np.float32))
         objective = "binary" if len(self.classes_) == 2 else "multiclass"
-        return self._fit_booster(X, enc.astype(np.float32), eval_set, objective)
+        return self._fit_booster(X, enc.astype(np.float32), eval_set, objective, sample_weight)
 
     def decision_function(self, X) -> np.ndarray:
         return self._raw(X)
