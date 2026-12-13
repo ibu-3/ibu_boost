@@ -165,8 +165,9 @@ def fit_predict(model, task, cfg, Xtr, ytr, Xva=None, yva=None, Xte=None, tuned=
         cfg = dict(cfg); c = cfg.pop("c", 2.0); lam = cfg.pop("lam", 1.0)
         if model in ("sbt_lw", "sbt_ss"):
             cfg.update(growth="leafwise", max_depth=64)
+        # n_jobs=1: every library runs single-threaded here (fair timings)
         kw = dict(params=ScreeningParams.from_threshold(c, gain_mode="chi2", lam=lam),
-                  objective="binary" if clf else "regression", **cfg)
+                  objective="binary" if clf else "regression", n_jobs=1, **cfg)
         if tuned:
             m = ScreeningBooster(n_estimators=MAX_ROUNDS, early_stopping_rounds=PATIENCE, **kw)
             m.fit(Xtr, ytr, eval_set=(Xva, yva))

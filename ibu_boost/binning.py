@@ -132,6 +132,17 @@ class Binner:
     def max_bins(self) -> int:
         return max(self.num_bins_per_feature())
 
+    def thresholds(self, features: np.ndarray, bins: np.ndarray) -> np.ndarray:
+        """Vectorised threshold(): right edge of each (feature, bin) pair."""
+        E = getattr(self, "_edge_matrix", None)
+        if E is None:
+            width = max(len(e) for e in self.bin_edges_) + 1
+            E = np.full((len(self.bin_edges_), width), np.inf)
+            for f, e in enumerate(self.bin_edges_):
+                E[f, :len(e)] = e
+            self._edge_matrix = E
+        return E[np.asarray(features, np.int64), np.asarray(bins, np.int64) + 1]
+
     def threshold(self, feature: int, bin_idx: int) -> float:
         """Right edge of the given bin — used as the split threshold in predict()."""
         edges = self.bin_edges_[feature]
