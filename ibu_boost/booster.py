@@ -128,6 +128,11 @@ class ScreeningBooster:
         the non-numeric columns of a DataFrame (category / object / string)
         or of an object array; a list of column indices or names; None: no
         encoding (non-numeric input is an error).
+    categorical_pairs : bool or int
+        Also encode every pair of categorical columns as a categorical column
+        (target statistics), if there are at most 10 (or the given number of)
+        categorical columns. Helps when interactions between ID-like columns
+        matter; off by default (no gain on most benchmark datasets).
     n_jobs : int or None
         CPU threads for leaf-wise growth with numba. The model does not
         depend on it. None (default): chosen per fit from features x bins
@@ -187,6 +192,7 @@ class ScreeningBooster:
         colsample_bytree: Optional[float] = None,
         n_jobs: Optional[int] = None,
         categorical_features="auto",
+        categorical_pairs=False,
     ):
         # None -> the v0.7 tuning-free preset for ordinary trees, pre-0.7 values for oblivious
         preset = tree_type == "non_oblivious"
@@ -203,6 +209,7 @@ class ScreeningBooster:
         self.n_estimators = n_estimators
         self.n_jobs = n_jobs
         self.categorical_features = categorical_features
+        self.categorical_pairs = categorical_pairs
         self.learning_rate = learning_rate
         self.max_depth = max_depth
         self.min_samples_leaf = min_samples_leaf
@@ -276,7 +283,8 @@ class ScreeningBooster:
                     (y_enc == np.round(y_enc)).all() else None
                 if K_enc is None:
                     raise ValueError("multiclass: y must hold class indices 0..K-1")
-            enc = CategoricalEncoder(cat_cols, n_in, random_state=self.random_state)
+            enc = CategoricalEncoder(cat_cols, n_in, random_state=self.random_state,
+                                     pairs=self.categorical_pairs)
             X = enc.fit_transform(X, y_enc, sample_weight, K_enc)
             self._cat_encoder = enc
             self.feature_names_in_, self.n_features_in_ = names, n_in
@@ -661,7 +669,7 @@ class ScreeningBooster:
             imp += np.bincount(f, g if importance_type == "gain" else None, minlength=F)[:F]
         enc = getattr(self, "_cat_encoder", None)
         if enc is not None:      # encoded columns -> the original column
-            imp = np.bincount(enc.column_source, imp, minlength=self.n_features_in_)
+            imp = enc.importance_to_columns(imp)
         return imp
 
     @property

@@ -115,8 +115,27 @@ def test_hybrid_codes_for_few_levels_target_stats_for_many():
     assert [t["mode"] for t in e.tables_] == ["codes", "target"]
     assert E.shape[1] == 1 + 2                                   # code | ts + freq
     np.testing.assert_array_equal(E[:5, 0], [{"c": 0, "a": 1, "b": 2}[v] for v in few[:5]])
-    np.testing.assert_array_equal(e.column_source, [0, 1, 1])
+    np.testing.assert_array_equal(e.importance_to_columns(np.array([1.0, 2.0, 3.0])), [1.0, 5.0])
     new = pd.DataFrame({"few": pd.Categorical(["z", None]), "many": ["0", "zzz"]})
     T = e.transform(new)
     assert np.isnan(T[:, 0]).all()                               # unseen / missing level -> NaN
     assert T[1, 1] == pytest.approx(e.prior_[0])                 # unseen -> prior
+
+
+def test_categorical_pairs_capture_interactions():
+    from sklearn.metrics import roc_auc_score
+    rng = np.random.default_rng(3)
+    n = 6000
+    a = rng.integers(0, 60, n).astype(str)
+    b = rng.integers(0, 60, n).astype(str)
+    y = ((a.astype(int) % 2) ^ (b.astype(int) % 2)).astype(float)       # pure interaction
+    df = pd.DataFrame({"a": a, "b": b, "x": rng.normal(size=n)})
+    auc = {}
+    for pairs in (False, True):
+        m = ScreeningBooster(objective="binary", n_estimators=150, learning_rate=0.1,
+                             categorical_pairs=pairs).fit(df[:4000], y[:4000])
+        auc[pairs] = roc_auc_score(y[4000:], m.predict_proba(df[4000:]))
+        fi = m.feature_importances_
+        assert fi.shape == (3,) and abs(fi.sum() - 1) < 1e-9
+    assert auc[False] < 0.7 < 0.9 < auc[True]
+    assert len(m._cat_encoder.pairs_) == 1

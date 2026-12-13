@@ -129,7 +129,8 @@ XGBoost には勝ち越します（25勝8敗、p=0.02）。
 - **目的関数**: 回帰（MSE）、二値分類（log-loss）、多クラス分類（softmax。1ラウンドにクラスごとに1本）
 - **scikit-learn 互換**: `ScreeningRegressor` / `ScreeningClassifier`。pandas の DataFrame 入力（数値・bool・欠損ありの整数/小数列）
 - **カテゴリ変数**: DataFrame の文字列・カテゴリ列を自動で扱う（水準が少なければ整数コード、多ければ out-of-fold のターゲット統計量と頻度）。
-  28件で LightGBM に25勝3敗、XGBoost に27勝1敗、CatBoost に16勝12敗（`benchmarks/REPORT_categorical.md`）
+  28件で LightGBM に25勝3敗、XGBoost に27勝1敗、CatBoost に16勝12敗（`benchmarks/REPORT_categorical.md`）。
+  `categorical_pairs=True` でカテゴリ同士の組み合わせも作る（ID 的な列の交互作用が効くデータ向け。Amazon で AUC 0.788 → 0.810）
 - **モデルの保存**: `model.save(path)` / `ibu_boost.load(path)`（pickle なので信頼できるファイルだけ読み込む）
 - **サンプルの重み**: `fit(X, y, sample_weight=w)`。勾配とヘシアンに重みを掛ける（XGBoost / LightGBM と同じ）
 - **特徴量重要度**: `feature_importances_`（スクリーニングにかけた標準化 gain の合計を正規化）、`feature_importance("split")`（分割回数）
