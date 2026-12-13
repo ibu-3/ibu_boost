@@ -12,6 +12,13 @@ Each categorical column becomes numeric columns the trees split on as usual:
   class (class frequencies).
 * frequency: the category's share of the training rows.
 
+Columns with at most CODES_MAX_LEVELS levels are encoded as ordinal codes
+instead (missing / unseen -> NaN). With ``pairs`` (categorical_pairs), every
+pair of categorical columns is added as one more categorical column (keys
+"a|b", always target statistics): this captures interactions between ID-like
+columns (Amazon employee access: AUC 0.788 -> 0.810) but is not a safe
+default (benchmarks/REPORT_categorical.md).
+
 Missing values form their own category; categories not seen in fit get
 the prior and frequency 0. Splits stay ordinary threshold splits, so the
 chi2 screening keeps its meaning (a native "best subset of categories"
@@ -54,6 +61,14 @@ def _keys(col: np.ndarray) -> np.ndarray:
 #: Categorical columns with at most this many levels (missing excluded) are
 #: encoded as ordinal codes, the others as target statistics + frequency.
 CODES_MAX_LEVELS: int = 32
+
+#: categorical_pairs=True: pairs are formed when there are at most this many
+#: categorical columns (45 pairs).
+PAIRS_DEFAULT_MAX_COLS: int = 10
+
+
+def _pair_keys(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return np.char.add(np.char.add(a.astype(str), "\x1f"), b.astype(str)).astype(object)
 
 
 def _codes(skeys: np.ndarray, cmap: dict) -> np.ndarray:
@@ -117,8 +132,12 @@ class CategoricalEncoder:
     """Fitted encoding of the categorical columns (see module docstring)."""
 
     def __init__(self, cat_cols: Sequence[int], n_cols: int, smoothing: float = 10.0,
-                 n_folds: int = 5, random_state: int = 0, max_code_levels: Optional[int] = None):
+                 n_folds: int = 5, random_state: int = 0, max_code_levels: Optional[int] = None,
+                 pairs=False):
         self.max_code_levels = CODES_MAX_LEVELS if max_code_levels is None else max_code_levels
+        # pairs: False / True (<= PAIRS_DEFAULT_MAX_COLS columns) / int (max columns)
+        self.pairs_max_cols = (0 if pairs is False or pairs is None else
+                               PAIRS_DEFAULT_MAX_COLS if pairs is True else int(pairs))
         self.cat_cols = list(cat_cols)
         self.n_cols = n_cols
         self.smoothing = float(smoothing)
@@ -146,14 +165,22 @@ class CategoricalEncoder:
         a = self.smoothing
         self.tables_ = []
         enc_cols = []
-        for j in self.cat_cols:
-            raw = _column(X, j)
-            keys = _keys(raw)
-            skeys = keys.astype(str)
+        # sources: single columns, then (optionally) pairs of columns
+        single_keys = {j: _keys(_column(X, j)) for j in self.cat_cols}
+        pool = self.cat_cols
+        self.pairs_ = ([(i, k) for n_, i in enumerate(pool) for k in pool[n_ + 1:]]
+                       if 2 <= len(pool) <= self.pairs_max_cols else [])
+        for j in self.cat_cols + self.pairs_:
+            pair = isinstance(j, tuple)
+            if pair:
+                skeys = _pair_keys(single_keys[j[0]].astype(str), single_keys[j[1]].astype(str))
+            else:
+                keys = single_keys[j]
+                skeys = keys.astype(str)
             cats, codes = np.unique(skeys, return_inverse=True)  # str: mixed types ok
             C = len(cats)
             n_levels = C - int(_MISSING in set(cats))
-            if n_levels <= self.max_code_levels:      # few levels: ordinal codes
+            if not pair and n_levels <= self.max_code_levels:      # few levels: ordinal codes
                 order = _level_order(X, j, keys)
                 cmap = {k: i for i, k in enumerate(order)}
                 self.tables_.append(dict(mode="codes", cats=cmap, width=1))
@@ -181,8 +208,9 @@ class CategoricalEncoder:
 
     def transform(self, X) -> np.ndarray:
         enc_cols = []
-        for j, tab in zip(self.cat_cols, self.tables_):
-            keys = _keys(_column(X, j)).astype(str)
+        single = {j: _keys(_column(X, j)).astype(str) for j in self.cat_cols}
+        for j, tab in zip(self.cat_cols + getattr(self, "pairs_", []), self.tables_):
+            keys = _pair_keys(single[j[0]], single[j[1]]) if isinstance(j, tuple) else single[j]
             if tab["mode"] == "codes":
                 enc_cols.append(_codes(keys, tab["cats"])[:, None])
                 continue
@@ -205,10 +233,17 @@ class CategoricalEncoder:
                    else np.empty((X.shape[0], 0)))
         return np.column_stack([num] + enc_cols) if enc_cols else num
 
-    @property
-    def column_source(self) -> np.ndarray:
-        """Original column index of every encoded column."""
-        src = list(self.num_cols_)
-        for j, tab in zip(self.cat_cols, self.tables_):
-            src += [j] * tab["width"]
-        return np.asarray(src, np.int64)
+    def importance_to_columns(self, imp: np.ndarray) -> np.ndarray:
+        """Importance per encoded column -> per original column (a pair's
+        share is split evenly between its two columns)."""
+        out = np.zeros(self.n_cols)
+        pos = 0
+        for j in self.num_cols_:
+            out[j] += imp[pos]; pos += 1
+        for j, tab in zip(self.cat_cols + getattr(self, "pairs_", []), self.tables_):
+            v = imp[pos:pos + tab["width"]].sum(); pos += tab["width"]
+            if isinstance(j, tuple):
+                out[j[0]] += v / 2; out[j[1]] += v / 2
+            else:
+                out[j] += v
+        return out

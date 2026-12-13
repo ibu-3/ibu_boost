@@ -328,7 +328,9 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
   category columns of a DataFrame are encoded automatically (ordinal codes
   up to 32 levels, out-of-fold target statistics + frequency above). On 28
   datasets: 25-3 vs LightGBM, 27-1 vs XGBoost, 16-12 vs CatBoost
-  (`benchmarks/REPORT_categorical.md`).
+  (`benchmarks/REPORT_categorical.md`). `categorical_pairs=True` also
+  encodes every pair of categorical columns (for interactions between
+  ID-like columns; Amazon employee access AUC 0.788 -> 0.810).
 - **Save / load**: `model.save(path)`, `ibu_boost.load(path)` (a pickle:
   load trusted files only).
 - **Sample weights**: `fit(X, y, sample_weight=w)` scales gradients and
@@ -431,6 +433,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.9.0: leaner split search, no subsample copies, `n_jobs` threads — 2.1 s single-thread, 1.35 s default | ✅ |
 | v0.10.0: scikit-learn estimators, pandas input, multiclass (softmax) | ✅ |
 | v0.11.0: sample weights, categorical features, save / load | ✅ |
+| v0.12.0: `categorical_pairs` (pairwise categorical combinations, opt-in) | ✅ |
 
 ## License
 

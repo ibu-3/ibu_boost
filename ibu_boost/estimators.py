@@ -148,6 +148,7 @@ class _ScreeningEstimator(_Base):
         colsample_bytree: Optional[float] = None,
         n_jobs: Optional[int] = None,
         categorical_features="auto",
+        categorical_pairs=False,
     ):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
@@ -169,6 +170,7 @@ class _ScreeningEstimator(_Base):
         self.colsample_bytree = colsample_bytree
         self.n_jobs = n_jobs
         self.categorical_features = categorical_features
+        self.categorical_pairs = categorical_pairs
 
     # -- fitting ---------------------------------------------------------- #
 

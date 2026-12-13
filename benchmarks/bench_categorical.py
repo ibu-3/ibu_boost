@@ -8,6 +8,7 @@
   sbt_ts     same, target statistics for every categorical column
   sbt_h128   same, codes up to 128 levels
   sbt_codes  ScreeningBooster defaults on pandas category codes (ordinal)
+  sbt_pairs  sbt + categorical_pairs=True
   lgbm       LightGBM defaults, pandas category columns (native splits)
   xgb        XGBoost defaults, tree_method="hist", enable_categorical=True
   cat        CatBoost defaults, cat_features (ordered target statistics)
@@ -42,8 +43,8 @@ CLF = [44156, 44157, 44159, 45035, 45036, 45038, 45039]
 HIGHCARD = [4135, 1590, 1461, 31, 41162, 981, 42178]
 REG = [44055, 44056, 44059, 44061, 44062, 44063, 44064, 44065, 44066, 44068,
        45041, 45042, 45043, 45045, 45046, 45047, 45048]
-MODELS = ("sbt", "sbt_ts", "sbt_h128", "sbt_codes", "lgbm", "xgb", "cat")
-CODE_LEVELS = {"sbt": 32, "sbt_ts": 0, "sbt_h128": 128, "sbt_codes": 32}
+MODELS = ("sbt", "sbt_ts", "sbt_h128", "sbt_codes", "sbt_pairs", "lgbm", "xgb", "cat")
+CODE_LEVELS = {"sbt": 32, "sbt_ts": 0, "sbt_h128": 128, "sbt_codes": 32, "sbt_pairs": 32}
 
 
 def get(data_dir, did):
@@ -91,7 +92,8 @@ def _fit_score(model, Xtr, Xte, ytr, yte, clf, cats, seed, did, name, task, X):
             from ibu_boost import ScreeningBooster
             import ibu_boost.categorical as _cat
             _cat.CODES_MAX_LEVELS = CODE_LEVELS[model]
-            m = ScreeningBooster(objective="binary" if clf else "regression", n_jobs=1, random_state=seed)
+            m = ScreeningBooster(objective="binary" if clf else "regression", n_jobs=1, random_state=seed,
+                                 categorical_pairs=model == "sbt_pairs")
             if model == "sbt_codes":
                 def codes(D):
                     D = D.copy()
