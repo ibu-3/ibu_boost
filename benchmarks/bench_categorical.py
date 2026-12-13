@@ -2,9 +2,12 @@
 "categorical" suites, Grinsztajn protocol (train <= 10k, test <= 50k rows,
 3 seeds), every library single-threaded with its own categorical handling:
 
-  sbt        ScreeningBooster defaults, categorical_features="auto"
-             (out-of-fold target statistics + frequency)
-  sbt_codes  ScreeningBooster defaults on integer category codes (ordinal)
+  sbt        ScreeningBooster defaults, categorical_features="auto":
+             codes for <= 32 levels, out-of-fold target statistics +
+             frequency above (ibu_boost.categorical.CODES_MAX_LEVELS)
+  sbt_ts     same, target statistics for every categorical column
+  sbt_h128   same, codes up to 128 levels
+  sbt_codes  ScreeningBooster defaults on pandas category codes (ordinal)
   lgbm       LightGBM defaults, pandas category columns (native splits)
   xgb        XGBoost defaults, tree_method="hist", enable_categorical=True
   cat        CatBoost defaults, cat_features (ordered target statistics)
@@ -33,9 +36,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 CLF = [44156, 44157, 44159, 45035, 45036, 45038, 45039]
+# extra binary datasets with high-cardinality categoricals (not Grinsztajn):
+# Amazon_employee_access, adult, bank-marketing, credit-g, kick,
+# kdd_internet_usage, telco-customer-churn
+HIGHCARD = [4135, 1590, 1461, 31, 41162, 981, 42178]
 REG = [44055, 44056, 44059, 44061, 44062, 44063, 44064, 44065, 44066, 44068,
        45041, 45042, 45043, 45045, 45046, 45047, 45048]
-MODELS = ("sbt", "sbt_codes", "lgbm", "xgb", "cat")
+MODELS = ("sbt", "sbt_ts", "sbt_h128", "sbt_codes", "lgbm", "xgb", "cat")
+CODE_LEVELS = {"sbt": 32, "sbt_ts": 0, "sbt_h128": 128, "sbt_codes": 32}
 
 
 def get(data_dir, did):
@@ -44,7 +52,7 @@ def get(data_dir, did):
     cats = [c for c in X.columns if str(X[c].dtype) in ("category", "object", "str", "string")]
     for c in cats:
         X[c] = X[c].astype("category")
-    task = "clf" if did in CLF else "reg"
+    task = "clf" if did in CLF + HIGHCARD else "reg"
     y = d["y"]
     if task == "clf":
         y = np.unique(np.asarray(y).astype(str), return_inverse=True)[1].astype(np.float32)
@@ -69,9 +77,20 @@ def run_one(args):
     clf = task == "clf"
     out = []
     for model in models:
+        try:
+            out.append(_fit_score(model, Xtr, Xte, ytr, yte, clf, cats, seed, did, name, task, X))
+        except Exception as e:      # record and go on (e.g. a library failing to import)
+            print(f"{name:34s} s{seed} {model:9s} ERROR {e!r}", flush=True)
+    return out
+
+
+def _fit_score(model, Xtr, Xte, ytr, yte, clf, cats, seed, did, name, task, X):
+    if True:
         t = time.perf_counter()
-        if model in ("sbt", "sbt_codes"):
+        if model.startswith("sbt"):
             from ibu_boost import ScreeningBooster
+            import ibu_boost.categorical as _cat
+            _cat.CODES_MAX_LEVELS = CODE_LEVELS[model]
             m = ScreeningBooster(objective="binary" if clf else "regression", n_jobs=1, random_state=seed)
             if model == "sbt_codes":
                 def codes(D):
@@ -99,8 +118,8 @@ def run_one(args):
             import catboost as cb
             def prep(D):
                 D = D.copy()
-                for c in cats:
-                    D[c] = D[c].astype(str)
+                for c in cats:      # CatBoost needs strings; NaN -> its own level
+                    D[c] = D[c].astype(object).where(D[c].notna(), "__nan__").astype(str)
                 return D
             m = (cb.CatBoostClassifier if clf else cb.CatBoostRegressor)(
                 verbose=0, thread_count=1, random_seed=seed, allow_writing_files=False)
@@ -112,10 +131,9 @@ def run_one(args):
             score = roc_auc_score(yte, p)
         else:
             score = 1 - np.mean((yte - p) ** 2) / np.var(yte)
-        out.append(dict(did=did, name=name, seed=seed, model=model, task=task, score=float(score),
-                        time_s=dt, n_cat=len(cats), n_features=X.shape[1]))
         print(f"{name:34s} s{seed} {model:9s} {'auc' if clf else 'r2'}={score:.4f} {dt:6.1f}s", flush=True)
-    return out
+        return dict(did=did, name=name, seed=seed, model=model, task=task, score=float(score),
+                    time_s=dt, n_cat=len(cats), n_features=X.shape[1])
 
 
 def main():
@@ -124,10 +142,17 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--models", nargs="*", default=list(MODELS))
     ap.add_argument("--out", default=str(Path(__file__).with_name("results_categorical.json")))
+    ap.add_argument("--ids", nargs="*", type=int, default=None)
     a = ap.parse_args()
-    ids = [d for d in CLF + REG if (Path(a.data) / f"{d}.pkl").exists()]
-    tasks = [(a.data, d, s, a.models) for d in ids for s in range(3)]
-    rows = []
+    ids = [d for d in (a.ids or CLF + REG + HIGHCARD) if (Path(a.data) / f"{d}.pkl").exists()]
+    rows = json.loads(Path(a.out).read_text()) if Path(a.out).exists() else []   # resume
+    done = {(r["did"], r["seed"], r["model"]) for r in rows}
+    tasks = []
+    for d in ids:
+        for s_ in range(3):
+            todo = [m for m in a.models if (d, s_, m) not in done]
+            if todo:
+                tasks.append((a.data, d, s_, todo))
     with ProcessPoolExecutor(a.jobs) as ex:
         for r in ex.map(run_one, tasks):
             rows += r

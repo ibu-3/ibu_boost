@@ -51,6 +51,30 @@ def _keys(col: np.ndarray) -> np.ndarray:
     return out
 
 
+#: Categorical columns with at most this many levels (missing excluded) are
+#: encoded as ordinal codes, the others as target statistics + frequency.
+CODES_MAX_LEVELS: int = 32
+
+
+def _codes(skeys: np.ndarray, cmap: dict) -> np.ndarray:
+    """Level index per row; missing / unseen levels -> NaN (learned default)."""
+    return np.fromiter((cmap.get(k, np.nan) for k in skeys), np.float64, len(skeys))
+
+
+def _level_order(X, j, keys) -> list:
+    """Level order for codes: the pandas category order if any, else numeric
+    order when every level is a number, else string order (keys as str)."""
+    if hasattr(X, "iloc"):
+        dt = X.iloc[:, j].dtype
+        if str(dt) == "category":
+            return [str(c) for c in dt.categories]
+    levels = {k for k in keys if not (isinstance(k, str) and k == _MISSING)}
+    try:
+        return [str(v) for v in sorted(levels, key=float)]
+    except (TypeError, ValueError):
+        return sorted(str(v) for v in levels)
+
+
 def numeric_dtype(dt) -> bool:
     return getattr(dt, "kind", "O") in "biuf"
 
@@ -93,7 +117,8 @@ class CategoricalEncoder:
     """Fitted encoding of the categorical columns (see module docstring)."""
 
     def __init__(self, cat_cols: Sequence[int], n_cols: int, smoothing: float = 10.0,
-                 n_folds: int = 5, random_state: int = 0):
+                 n_folds: int = 5, random_state: int = 0, max_code_levels: Optional[int] = None):
+        self.max_code_levels = CODES_MAX_LEVELS if max_code_levels is None else max_code_levels
         self.cat_cols = list(cat_cols)
         self.n_cols = n_cols
         self.smoothing = float(smoothing)
@@ -122,9 +147,18 @@ class CategoricalEncoder:
         self.tables_ = []
         enc_cols = []
         for j in self.cat_cols:
-            keys = _keys(_column(X, j))
-            cats, codes = np.unique(keys.astype(str), return_inverse=True)  # str: mixed types ok
+            raw = _column(X, j)
+            keys = _keys(raw)
+            skeys = keys.astype(str)
+            cats, codes = np.unique(skeys, return_inverse=True)  # str: mixed types ok
             C = len(cats)
+            n_levels = C - int(_MISSING in set(cats))
+            if n_levels <= self.max_code_levels:      # few levels: ordinal codes
+                order = _level_order(X, j, keys)
+                cmap = {k: i for i, k in enumerate(order)}
+                self.tables_.append(dict(mode="codes", cats=cmap, width=1))
+                enc_cols.append(_codes(skeys, cmap)[:, None])
+                continue
             # per-(fold, category) weighted sums of the targets and counts
             S = np.zeros((self.n_folds, C, self.n_targets_))
             W = np.zeros((self.n_folds, C))
@@ -139,8 +173,9 @@ class CategoricalEncoder:
             ts_rows = ts_oof[fold, codes]              # [N, T]
             freq_rows = (np.bincount(codes, minlength=C) / N)[codes]
             full = (St + a * self.prior_) / (Wt[:, None] + a)
-            self.tables_.append(dict(cats={c: i for i, c in enumerate(cats)}, ts=full,
-                                     freq=np.bincount(codes, minlength=C) / N))
+            self.tables_.append(dict(mode="target", cats={c: i for i, c in enumerate(cats)}, ts=full,
+                                     freq=np.bincount(codes, minlength=C) / N,
+                                     width=self.n_targets_ + 1))
             enc_cols.append(np.column_stack([ts_rows, freq_rows]))
         return self._assemble(X, enc_cols)
 
@@ -148,6 +183,9 @@ class CategoricalEncoder:
         enc_cols = []
         for j, tab in zip(self.cat_cols, self.tables_):
             keys = _keys(_column(X, j)).astype(str)
+            if tab["mode"] == "codes":
+                enc_cols.append(_codes(keys, tab["cats"])[:, None])
+                continue
             idx = np.fromiter((tab["cats"].get(k, -1) for k in keys), np.int64, len(keys))
             seen = idx >= 0
             ts = np.tile(self.prior_, (len(keys), 1))
@@ -171,6 +209,6 @@ class CategoricalEncoder:
     def column_source(self) -> np.ndarray:
         """Original column index of every encoded column."""
         src = list(self.num_cols_)
-        for j in self.cat_cols:
-            src += [j] * (self.n_targets_ + 1)
+        for j, tab in zip(self.cat_cols, self.tables_):
+            src += [j] * tab["width"]
         return np.asarray(src, np.int64)
