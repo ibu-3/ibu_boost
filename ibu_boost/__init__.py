@@ -23,6 +23,7 @@ from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
 from .estimators import ScreeningClassifier, ScreeningRegressor
 from .oblivious_tree import ObliviousTree
 from .param_search import ScreeningParamSearch
+from .persistence import load
 from .screening_split import (
     ScreeningParams,
     build_histogram_numpy,
@@ -41,6 +42,7 @@ __all__ = [
     "ObliviousTree",
     "ScreeningParamSearch",
     "ScreeningTree",
+    "load",
     "build_histogram_numpy",
     "screening_split_numpy",
     "screening_split_triton",

@@ -83,6 +83,14 @@ except ImportError:  # pragma: no cover - exercised only without sklearn
 _NO_Y = object()
 
 
+def _has_categorical(est, X) -> bool:
+    from .categorical import find_categorical
+    try:
+        return bool(find_categorical(X, getattr(est, "categorical_features", None)))
+    except (ValueError, TypeError, IndexError, AttributeError):
+        return False
+
+
 def _validate(est, X, y=_NO_Y, reset=True, y_numeric=False):
     """scikit-learn's standard input validation when sklearn is installed
     (messages, sparse / complex / empty input, feature_names_in_); else X
@@ -92,14 +100,19 @@ def _validate(est, X, y=_NO_Y, reset=True, y_numeric=False):
         raise ValueError(f"{type(est).__name__} requires y to be passed, but the target y is None")
     if not _HAVE_SKLEARN:
         return X, (y if fitting else None)
-    kw = dict(reset=reset, dtype=np.float64, ensure_min_samples=2 if fitting else 1)
+    cat = _has_categorical(est, X)
+    kw = dict(reset=reset, dtype=None if cat else np.float64,
+              ensure_min_samples=2 if fitting else 1)
     if fitting:
         kw.update(y=y, y_numeric=y_numeric)
+    fin = False if cat else "allow-nan"
     try:
         from sklearn.utils.validation import validate_data      # sklearn >= 1.6
-        out = validate_data(est, X, ensure_all_finite="allow-nan", **kw)
+        out = validate_data(est, X, ensure_all_finite=fin, **kw)
     except ImportError:                                          # older sklearn
-        out = est._validate_data(X, force_all_finite="allow-nan", **kw)
+        out = est._validate_data(X, force_all_finite=fin, **kw)
+    if cat:     # checks / bookkeeping only: the booster encodes the raw input
+        out = (X, out[1]) if fitting else X
     return out if fitting else (out, None)
 
 
@@ -134,6 +147,7 @@ class _ScreeningEstimator(_Base):
         subsample: Optional[float] = None,
         colsample_bytree: Optional[float] = None,
         n_jobs: Optional[int] = None,
+        categorical_features="auto",
     ):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
@@ -154,6 +168,7 @@ class _ScreeningEstimator(_Base):
         self.subsample = subsample
         self.colsample_bytree = colsample_bytree
         self.n_jobs = n_jobs
+        self.categorical_features = categorical_features
 
     # -- fitting ---------------------------------------------------------- #
 
@@ -198,6 +213,12 @@ class _ScreeningEstimator(_Base):
         self._check_fitted()
         return self.booster_.best_iteration_
 
+    def save(self, path) -> None:
+        """Write the fitted estimator to ``path`` (load with ibu_boost.load).
+        The file is a pickle: only load files you trust."""
+        from .persistence import save
+        save(self, path)
+
     @property
     def feature_importances_(self) -> np.ndarray:
         """Total screened split gain per feature, normalised to sum to 1
@@ -213,6 +234,9 @@ class _ScreeningEstimator(_Base):
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True          # NaN = missing, learned direction
+        if getattr(self, "categorical_features", None) is not None:
+            tags.input_tags.categorical = True    # encoded (ibu_boost.categorical)
+            tags.input_tags.string = True
         return tags
 
     def _more_tags(self):                         # scikit-learn < 1.6

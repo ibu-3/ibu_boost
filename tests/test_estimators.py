@@ -147,7 +147,7 @@ def test_dataframe_non_numeric_rejected():
     df = pd.DataFrame(X)
     df["s"] = "x"
     with pytest.raises((TypeError, ValueError)):
-        ScreeningBooster(**FAST).fit(df, y)
+        ScreeningBooster(categorical_features=None, **FAST).fit(df, y)
 
 
 def test_booster_input_checks():

@@ -28,6 +28,7 @@ from typing import Literal, Optional
 import numpy as np
 
 from .binning import Binner
+from .categorical import CategoricalEncoder, find_categorical
 from .diagnostics import ScreeningDiagnostics
 from .oblivious_tree import ObliviousTree
 from .screening_split import ScreeningParams
@@ -51,8 +52,8 @@ def _as_matrix(X, feature_names=None, what="X"):
                         "uint32", "uint64", "float32", "float64"))]
         if bad:
             raise TypeError(
-                f"{what}: columns {bad[:5]} are not numeric; encode them first "
-                "(e.g. pandas category -> .cat.codes, with -1 replaced by NaN)")
+                f"{what}: columns {bad[:5]} are not numeric; pass categorical_features="
+                "'auto' (default) or a list of columns to encode them")
         if feature_names is not None and (
                 len(names) != len(feature_names) or (names != feature_names).any()):
             raise ValueError(
@@ -121,6 +122,12 @@ class ScreeningBooster:
     device : {"cpu", "cuda"}
         "cuda" routes histogram building and screening through Triton kernels;
         requires torch + triton installed and a CUDA-capable GPU.
+    categorical_features : "auto", None or list
+        Columns to treat as categorical, encoded as out-of-fold target
+        statistics + frequency (see ibu_boost.categorical). "auto" (default):
+        the non-numeric columns of a DataFrame (category / object / string)
+        or of an object array; a list of column indices or names; None: no
+        encoding (non-numeric input is an error).
     n_jobs : int or None
         CPU threads for leaf-wise growth with numba. The model does not
         depend on it. None (default): chosen per fit from features x bins
@@ -179,6 +186,7 @@ class ScreeningBooster:
         subsample: Optional[float] = None,
         colsample_bytree: Optional[float] = None,
         n_jobs: Optional[int] = None,
+        categorical_features="auto",
     ):
         # None -> the v0.7 tuning-free preset for ordinary trees, pre-0.7 values for oblivious
         preset = tree_type == "non_oblivious"
@@ -194,6 +202,7 @@ class ScreeningBooster:
             colsample_bytree = 0.8 if preset else 1.0
         self.n_estimators = n_estimators
         self.n_jobs = n_jobs
+        self.categorical_features = categorical_features
         self.learning_rate = learning_rate
         self.max_depth = max_depth
         self.min_samples_leaf = min_samples_leaf
@@ -254,8 +263,27 @@ class ScreeningBooster:
         hessians are multiplied by them (as in XGBoost / LightGBM), and the
         initial score is the weighted mean / class prior. min_samples_leaf
         still counts rows; bins are fitted on the rows with positive weight."""
-        X, self.feature_names_in_ = _as_matrix(X)
-        self.n_features_in_ = X.shape[1]
+        self._cat_encoder = None
+        cat_cols = find_categorical(X, self.categorical_features) if X is not None else []
+        if cat_cols:
+            names = (np.asarray([str(c) for c in X.columns], dtype=object)
+                     if hasattr(X, "columns") else None)
+            n_in = X.shape[1]
+            y_enc = np.asarray(y, dtype=np.float32).ravel()
+            K_enc = None
+            if self.objective == "multiclass":
+                K_enc = int(np.nanmax(y_enc)) + 1 if len(y_enc) and (y_enc >= 0).all() and \
+                    (y_enc == np.round(y_enc)).all() else None
+                if K_enc is None:
+                    raise ValueError("multiclass: y must hold class indices 0..K-1")
+            enc = CategoricalEncoder(cat_cols, n_in, random_state=self.random_state)
+            X = enc.fit_transform(X, y_enc, sample_weight, K_enc)
+            self._cat_encoder = enc
+            self.feature_names_in_, self.n_features_in_ = names, n_in
+        else:
+            X, self.feature_names_in_ = _as_matrix(X)
+            self.n_features_in_ = X.shape[1]
+        self._n_internal = X.shape[1]
         y = np.asarray(y, dtype=np.float32).ravel()
         if len(y) != len(X):
             raise ValueError(f"X has {len(X)} rows but y has {len(y)}")
@@ -567,6 +595,16 @@ class ScreeningBooster:
 
     def _check_X(self, X, what="X") -> np.ndarray:
         """X at predict time: same columns (and names, for DataFrames) as in fit."""
+        enc = getattr(self, "_cat_encoder", None)
+        if enc is not None:
+            names = getattr(self, "feature_names_in_", None)
+            if hasattr(X, "columns") and names is not None:
+                got = np.asarray([str(c) for c in X.columns], dtype=object)
+                if len(got) != len(names) or (got != names).any():
+                    raise ValueError(f"{what}: feature names differ from those seen in fit")
+            if np.ndim(X) != 2 or X.shape[1] != self.n_features_in_:
+                raise ValueError(f"{what} must have {self.n_features_in_} columns")
+            return enc.transform(X)
         X, _ = _as_matrix(X, getattr(self, "feature_names_in_", None), what)
         nf = getattr(self, "n_features_in_", None)
         if nf is not None and X.shape[1] != nf:
@@ -600,6 +638,12 @@ class ScreeningBooster:
     # Diagnostics helpers                                                  #
     # ------------------------------------------------------------------ #
 
+    def save(self, path) -> None:
+        """Write the fitted model to ``path`` (load with ibu_boost.load).
+        The file is a pickle: only load files you trust."""
+        from .persistence import save
+        save(self, path)
+
     def feature_importance(self, importance_type: str = "gain") -> np.ndarray:
         """Per-feature importance over all trees, shape (n_features_in_,).
 
@@ -610,11 +654,14 @@ class ScreeningBooster:
             raise ValueError(f"importance_type must be 'gain' or 'split', got {importance_type!r}")
         if not self.trees_:
             raise ValueError("the model is not fitted")
-        F = self.n_features_in_
+        F = getattr(self, "_n_internal", self.n_features_in_)
         imp = np.zeros(F)
         for tree in self.trees_:
             f, g = tree.split_stats()
             imp += np.bincount(f, g if importance_type == "gain" else None, minlength=F)[:F]
+        enc = getattr(self, "_cat_encoder", None)
+        if enc is not None:      # encoded columns -> the original column
+            imp = np.bincount(enc.column_source, imp, minlength=self.n_features_in_)
         return imp
 
     @property
