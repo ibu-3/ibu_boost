@@ -28,6 +28,7 @@ from typing import Literal, Optional
 import numpy as np
 
 from .binning import Binner
+from .categorical import CategoricalEncoder, find_categorical
 from .diagnostics import ScreeningDiagnostics
 from .oblivious_tree import ObliviousTree
 from .screening_split import ScreeningParams
@@ -51,8 +52,8 @@ def _as_matrix(X, feature_names=None, what="X"):
                         "uint32", "uint64", "float32", "float64"))]
         if bad:
             raise TypeError(
-                f"{what}: columns {bad[:5]} are not numeric; encode them first "
-                "(e.g. pandas category -> .cat.codes, with -1 replaced by NaN)")
+                f"{what}: columns {bad[:5]} are not numeric; pass categorical_features="
+                "'auto' (default) or a list of columns to encode them")
         if feature_names is not None and (
                 len(names) != len(feature_names) or (names != feature_names).any()):
             raise ValueError(
@@ -121,6 +122,12 @@ class ScreeningBooster:
     device : {"cpu", "cuda"}
         "cuda" routes histogram building and screening through Triton kernels;
         requires torch + triton installed and a CUDA-capable GPU.
+    categorical_features : "auto", None or list
+        Columns to treat as categorical, encoded as out-of-fold target
+        statistics + frequency (see ibu_boost.categorical). "auto" (default):
+        the non-numeric columns of a DataFrame (category / object / string)
+        or of an object array; a list of column indices or names; None: no
+        encoding (non-numeric input is an error).
     n_jobs : int or None
         CPU threads for leaf-wise growth with numba. The model does not
         depend on it. None (default): chosen per fit from features x bins
@@ -179,6 +186,7 @@ class ScreeningBooster:
         subsample: Optional[float] = None,
         colsample_bytree: Optional[float] = None,
         n_jobs: Optional[int] = None,
+        categorical_features="auto",
     ):
         # None -> the v0.7 tuning-free preset for ordinary trees, pre-0.7 values for oblivious
         preset = tree_type == "non_oblivious"
@@ -194,6 +202,7 @@ class ScreeningBooster:
             colsample_bytree = 0.8 if preset else 1.0
         self.n_estimators = n_estimators
         self.n_jobs = n_jobs
+        self.categorical_features = categorical_features
         self.learning_rate = learning_rate
         self.max_depth = max_depth
         self.min_samples_leaf = min_samples_leaf
@@ -245,16 +254,53 @@ class ScreeningBooster:
     # Fit                                                                  #
     # ------------------------------------------------------------------ #
 
-    def fit(self, X: np.ndarray, y: np.ndarray, eval_set=None) -> "ScreeningBooster":
-        """eval_set: optional (X_val, y_val); used to choose the threshold each
-        round when params="auto" (otherwise ignored)."""
-        X, self.feature_names_in_ = _as_matrix(X)
-        self.n_features_in_ = X.shape[1]
+    def fit(self, X: np.ndarray, y: np.ndarray, eval_set=None,
+            sample_weight=None) -> "ScreeningBooster":
+        """eval_set: optional (X_val, y_val) for early stopping and
+        params="auto" (its loss is unweighted).
+
+        sample_weight: optional non-negative per-row weights. Gradients and
+        hessians are multiplied by them (as in XGBoost / LightGBM), and the
+        initial score is the weighted mean / class prior. min_samples_leaf
+        still counts rows; bins are fitted on the rows with positive weight."""
+        self._cat_encoder = None
+        cat_cols = find_categorical(X, self.categorical_features) if X is not None else []
+        if cat_cols:
+            names = (np.asarray([str(c) for c in X.columns], dtype=object)
+                     if hasattr(X, "columns") else None)
+            n_in = X.shape[1]
+            y_enc = np.asarray(y, dtype=np.float32).ravel()
+            K_enc = None
+            if self.objective == "multiclass":
+                K_enc = int(np.nanmax(y_enc)) + 1 if len(y_enc) and (y_enc >= 0).all() and \
+                    (y_enc == np.round(y_enc)).all() else None
+                if K_enc is None:
+                    raise ValueError("multiclass: y must hold class indices 0..K-1")
+            enc = CategoricalEncoder(cat_cols, n_in, random_state=self.random_state)
+            X = enc.fit_transform(X, y_enc, sample_weight, K_enc)
+            self._cat_encoder = enc
+            self.feature_names_in_, self.n_features_in_ = names, n_in
+        else:
+            X, self.feature_names_in_ = _as_matrix(X)
+            self.n_features_in_ = X.shape[1]
+        self._n_internal = X.shape[1]
         y = np.asarray(y, dtype=np.float32).ravel()
         if len(y) != len(X):
             raise ValueError(f"X has {len(X)} rows but y has {len(y)}")
         if not np.isfinite(y).all():
             raise ValueError("y contains NaN or infinity")
+        w = None
+        if sample_weight is not None:
+            w = np.asarray(sample_weight, dtype=np.float64)
+            if w.ndim == 0:
+                w = np.full(len(y), float(w))
+            w = w.ravel()
+            if len(w) != len(y):
+                raise ValueError(f"sample_weight has {len(w)} entries but X has {len(y)} rows")
+            if not np.isfinite(w).all() or (w < 0).any():
+                raise ValueError("sample_weight must be finite and non-negative")
+            if w.sum() <= 0:
+                raise ValueError("sample_weight sums to zero")
 
         X_val = y_val = None
         if eval_set is not None:
@@ -265,13 +311,15 @@ class ScreeningBooster:
             n_val = max(1, int(round(self.validation_fraction * len(X))))
             vi, ti = perm[:n_val], perm[n_val:]
             X_val, y_val, X, y = X[vi], y[vi], X[ti], y[ti]
+            if w is not None:
+                w = w[ti]
 
         K = 1
         if self.objective == "regression":
-            self.base_score_ = float(np.mean(y))
+            self.base_score_ = float(np.average(y, weights=w))
             y_pred = np.full(len(y), self.base_score_, dtype=np.float32)
         elif self.objective == "binary":
-            p_mean = float(np.clip(np.mean(y), 1e-6, 1 - 1e-6))
+            p_mean = float(np.clip(np.average(y, weights=w), 1e-6, 1 - 1e-6))
             self.base_score_ = float(np.log(p_mean / (1.0 - p_mean)))
             y_pred = np.full(len(y), self.base_score_, dtype=np.float32)
         elif self.objective == "multiclass":
@@ -284,7 +332,8 @@ class ScreeningBooster:
                 raise NotImplementedError("params='auto' is not supported with objective='multiclass'")
             if self.device == "cuda" and self.tree_type == "non_oblivious":
                 raise NotImplementedError("objective='multiclass' runs on device='cpu' for ordinary trees")
-            prior = np.clip(np.bincount(y.astype(np.int64), minlength=K) / len(y), 1e-6, None)
+            cnt = np.bincount(y.astype(np.int64), weights=w, minlength=K)
+            prior = np.clip(cnt / cnt.sum(), 1e-6, None)
             logp = np.log(prior)
             self.base_score_ = (logp - logp.mean()).astype(np.float64)
             y_pred = np.tile(self.base_score_.astype(np.float32), (len(y), 1))
@@ -296,7 +345,8 @@ class ScreeningBooster:
 
         # Fit binner and bin X once; reuse every round.
         self._binner = Binner(self.num_bins)
-        self._binner.fit(X)
+        self._binner.fit(X if (w is None or (w > 0).all()) else X[w > 0])
+        w32 = None if w is None else w.astype(np.float32)
         X_binned = self._binner.transform(X).astype(np.int32)
 
         # For CUDA: pre-load X_binned to GPU once; reuse across all rounds.
@@ -324,6 +374,8 @@ class ScreeningBooster:
         if gpu_loop:
             import torch
             y_t = torch.from_numpy(y).cuda()
+            if w is not None:
+                w_t = torch.from_numpy(w.astype(np.float32)).cuda()
             y_pred_t = torch.from_numpy(y_pred).cuda()
 
         # CPU leaf-wise growth with numba: trees read rows / columns of the
@@ -344,8 +396,12 @@ class ScreeningBooster:
             if gpu_loop:
                 G = H = None
                 g_gpu, h_gpu = self._gradients_torch(y_t, y_pred_t)
+                if w is not None:
+                    g_gpu = g_gpu * w_t; h_gpu = h_gpu * w_t
             else:
                 G, H = self._gradients(y, y_pred)       # [N], or [K, N] for multiclass
+                if w is not None:
+                    G = (G * w32).astype(np.float32); H = (H * w32).astype(np.float32)
 
             # one row / column draw per round, shared by the round's K trees
             rows, cols = self._draw_subsample(rng_sub, *X_binned.shape)
@@ -539,6 +595,16 @@ class ScreeningBooster:
 
     def _check_X(self, X, what="X") -> np.ndarray:
         """X at predict time: same columns (and names, for DataFrames) as in fit."""
+        enc = getattr(self, "_cat_encoder", None)
+        if enc is not None:
+            names = getattr(self, "feature_names_in_", None)
+            if hasattr(X, "columns") and names is not None:
+                got = np.asarray([str(c) for c in X.columns], dtype=object)
+                if len(got) != len(names) or (got != names).any():
+                    raise ValueError(f"{what}: feature names differ from those seen in fit")
+            if np.ndim(X) != 2 or X.shape[1] != self.n_features_in_:
+                raise ValueError(f"{what} must have {self.n_features_in_} columns")
+            return enc.transform(X)
         X, _ = _as_matrix(X, getattr(self, "feature_names_in_", None), what)
         nf = getattr(self, "n_features_in_", None)
         if nf is not None and X.shape[1] != nf:
@@ -572,6 +638,12 @@ class ScreeningBooster:
     # Diagnostics helpers                                                  #
     # ------------------------------------------------------------------ #
 
+    def save(self, path) -> None:
+        """Write the fitted model to ``path`` (load with ibu_boost.load).
+        The file is a pickle: only load files you trust."""
+        from .persistence import save
+        save(self, path)
+
     def feature_importance(self, importance_type: str = "gain") -> np.ndarray:
         """Per-feature importance over all trees, shape (n_features_in_,).
 
@@ -582,11 +654,14 @@ class ScreeningBooster:
             raise ValueError(f"importance_type must be 'gain' or 'split', got {importance_type!r}")
         if not self.trees_:
             raise ValueError("the model is not fitted")
-        F = self.n_features_in_
+        F = getattr(self, "_n_internal", self.n_features_in_)
         imp = np.zeros(F)
         for tree in self.trees_:
             f, g = tree.split_stats()
             imp += np.bincount(f, g if importance_type == "gain" else None, minlength=F)[:F]
+        enc = getattr(self, "_cat_encoder", None)
+        if enc is not None:      # encoded columns -> the original column
+            imp = np.bincount(enc.column_source, imp, minlength=self.n_features_in_)
         return imp
 
     @property

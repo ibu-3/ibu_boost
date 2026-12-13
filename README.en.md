@@ -90,7 +90,8 @@ from ibu_boost import ScreeningClassifier, ScreeningRegressor
 
 clf = ScreeningClassifier().fit(X_tr, y_tr)   # any labels; 3+ classes -> softmax
 proba = clf.predict_proba(X_te)               # [n, n_classes]
-reg = ScreeningRegressor().fit(df_tr, y_tr)   # DataFrame; names in feature_names_in_
+reg = ScreeningRegressor().fit(df_tr, y_tr)   # DataFrame, string / category columns too
+reg.save("model.ibu")                         # ibu_boost.load("model.ibu")
 ```
 
 ## Benchmarks
@@ -323,6 +324,15 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
 - **scikit-learn API**: `ScreeningRegressor` / `ScreeningClassifier`
   (pass `check_estimator`), pandas DataFrame input (numeric, bool and
   nullable columns; `feature_names_in_`).
+- **Categorical features** (`categorical_features="auto"`): string /
+  category columns of a DataFrame are encoded automatically (ordinal codes
+  up to 32 levels, out-of-fold target statistics + frequency above). On 28
+  datasets: 25-3 vs LightGBM, 27-1 vs XGBoost, 16-12 vs CatBoost
+  (`benchmarks/REPORT_categorical.md`).
+- **Save / load**: `model.save(path)`, `ibu_boost.load(path)` (a pickle:
+  load trusted files only).
+- **Sample weights**: `fit(X, y, sample_weight=w)` scales gradients and
+  hessians (as in XGBoost / LightGBM); `min_samples_leaf` still counts rows.
 - **Feature importances**: `feature_importances_` (total screened,
   standardised split gain, normalised) and `feature_importance("split")`.
 - **Screening diagnostics**: `model.mean_accept_rate()` reports the
@@ -420,6 +430,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.8.0: numba CPU kernels — default fit 43 s → 3.8 s median, accuracy unchanged | ✅ |
 | v0.9.0: leaner split search, no subsample copies, `n_jobs` threads — 2.1 s single-thread, 1.35 s default | ✅ |
 | v0.10.0: scikit-learn estimators, pandas input, multiclass (softmax) | ✅ |
+| v0.11.0: sample weights, categorical features, save / load | ✅ |
 
 ## License
 
