@@ -75,6 +75,10 @@ class ScreeningBooster:
     device : {"cpu", "cuda"}
         "cuda" routes histogram building and screening through Triton kernels;
         requires torch + triton installed and a CUDA-capable GPU.
+    n_jobs : int or None
+        CPU threads for leaf-wise growth with numba. The model does not
+        depend on it. None (default): chosen per fit from features x bins
+        (1, 4 or 8 threads); -1: all cores; k: k threads.
 
     Learned threshold (params="auto")
     ---------------------------------
@@ -128,6 +132,7 @@ class ScreeningBooster:
         shrinkage: Optional[float] = None,
         subsample: Optional[float] = None,
         colsample_bytree: Optional[float] = None,
+        n_jobs: Optional[int] = None,
     ):
         # None -> the v0.7 tuning-free preset for ordinary trees, pre-0.7 values for oblivious
         preset = tree_type == "non_oblivious"
@@ -142,6 +147,7 @@ class ScreeningBooster:
         if colsample_bytree is None:
             colsample_bytree = 0.8 if preset else 1.0
         self.n_estimators = n_estimators
+        self.n_jobs = n_jobs
         self.learning_rate = learning_rate
         self.max_depth = max_depth
         self.min_samples_leaf = min_samples_leaf
@@ -250,6 +256,19 @@ class ScreeningBooster:
             y_t = torch.from_numpy(y).cuda()
             y_pred_t = torch.from_numpy(y_pred).cuda()
 
+        # CPU leaf-wise growth with numba: trees read rows / columns of the
+        # full binned matrix directly (no per-round subsample copies)
+        from . import tree as _tree_mod
+        from . import _numba_kernels as _nbk
+        fast = (self.device == "cpu" and self.tree_type == "non_oblivious"
+                and self.growth == "leafwise" and _nbk.AVAILABLE and _tree_mod.USE_NUMBA
+                and _tree_mod.USE_COMPILED_GROWER)
+        if fast:
+            X_binned = np.ascontiguousarray(X_binned, dtype=np.int32)
+            ctx = dict(B=self._binner.max_bins(), any_missing=bool((X_binned < 0).any()), Xt=None)
+            all_cols = np.arange(X_binned.shape[1])
+            all_rows = np.arange(X_binned.shape[0])
+
         for _ in range(self.n_estimators):
             g_gpu = h_gpu = None
             if gpu_loop:
@@ -264,7 +283,10 @@ class ScreeningBooster:
 
             tree = self._make_tree()
             rows, cols = self._draw_subsample(rng_sub, *X_binned.shape)
-            if rows is None and cols is None:
+            if fast:
+                tree.fit_compiled(X_binned, g, h, all_rows if rows is None else rows,
+                                  all_cols if cols is None else cols, self._binner, ctx)
+            elif rows is None and cols is None:
                 tree.fit_gradients(
                     X, g, h,
                     binner=self._binner,
@@ -300,7 +322,10 @@ class ScreeningBooster:
             self.round_diagnostics_.append(tree.diagnostics)
             # Training-set predictions come from the routing done during fit
             # (no per-round re-traversal of X).
-            if rows is not None or cols is not None:     # tree saw a subsample
+            if fast:
+                y_pred = (y_pred + self.learning_rate * tree.full_train_predictions(X_binned)
+                          ).astype(np.float32)
+            elif rows is not None or cols is not None:     # tree saw a subsample
                 upd = self.learning_rate * tree.predict_binned(X_binned)
                 if gpu_loop:
                     y_pred_t += torch.from_numpy(upd.astype(np.float32)).cuda()
@@ -397,6 +422,7 @@ class ScreeningBooster:
                 growth=self.growth,
                 max_leaves=self.max_leaves,
                 shrinkage=self.shrinkage,
+                n_jobs=self.n_jobs,
             )
         elif self.tree_type == "oblivious":
             return ObliviousTree(

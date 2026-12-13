@@ -41,6 +41,30 @@ USE_COMPILED_GROWER: bool = True
 #: accepted candidate plus a median; ~half of split-search time). Otherwise
 #: they are NaN; n_accepted, accept_rate and rho_max are always exact.
 FULL_DIAGNOSTICS: bool = False
+#: Use threads only when features x bins >= this.
+PAR_MIN_CELLS: int = 1024
+
+
+def _resolve_threads(n_jobs, cells: int) -> int:
+    """n_jobs -> thread count. None (default) = automatic from the histogram
+    size (features x bins): 1 below PAR_MIN_CELLS, 4 below 32768, else 8 —
+    a split's work is small, so more threads mostly add synchronisation
+    (measured on 16-35 benchmark datasets, 24-thread hybrid CPU).
+    -1 = all cores; k = min(k, all cores)."""
+    import numba
+    top = numba.config.NUMBA_NUM_THREADS
+    if n_jobs is None:
+        want = 1 if cells < PAR_MIN_CELLS else (4 if cells < 32768 else 8)
+        return max(1, min(want, top))
+    if n_jobs < 0:
+        return top
+    return max(1, min(int(n_jobs), top))
+
+
+def _numba_set_threads(n: int) -> None:
+    import numba
+    if numba.get_num_threads() != n:
+        numba.set_num_threads(n)
 _POOL = None    # histogram scratch reused across trees by the compiled grower
 
 _TRITON_AVAILABLE: bool | None = None   # cached after first check
@@ -120,6 +144,10 @@ class ScreeningTree:
         w = max(0, 1 − k / x), x = its screened statistic (≈ χ²₁ under the
         null), i.e. child value = parent value + w · (child − parent),
         applied top-down (positive-part James–Stein). 0 = off.
+    n_jobs : int or None
+        Threads for CPU leaf-wise growth with numba (features are split
+        across threads; the tree is the same for any value). None = chosen
+        from the histogram size (1, 4 or 8); -1 = all cores; k = k threads.
     """
 
     def __init__(
@@ -132,10 +160,12 @@ class ScreeningTree:
         growth: str = "depthwise",
         max_leaves: int = 31,
         shrinkage: float = 0.0,
+        n_jobs: Optional[int] = None,
     ):
         if growth not in ("depthwise", "leafwise"):
             raise ValueError(f"growth must be 'depthwise' or 'leafwise', got {growth!r}")
         self.growth = growth
+        self.n_jobs = n_jobs
         self.max_leaves = max_leaves
         self.shrinkage = shrinkage
         self.max_depth = max_depth
@@ -643,19 +673,50 @@ class ScreeningTree:
     def _grow_leafwise_compiled(self, X, g, h, boosting, weighted, B) -> None:
         """growth="leafwise" on CPU, the whole tree in one numba call
         (bit-identical to the Python loop with the numba kernels)."""
-        global _POOL
         N, F = X.shape
+        self._grow_compiled(X, g, h, np.arange(N), np.arange(F), None,
+                            bool((X < 0).any()), boosting, weighted, B,
+                            getattr(self, "_feature_map", None))
+
+    def fit_compiled(self, X_binned, g, h, rows, cols, binner, ctx) -> "ScreeningTree":
+        """Boosting fit on rows ``rows`` and columns ``cols`` of the full
+        binned matrix (no subsample copies). ctx: per-fit cache shared by the
+        booster's trees (B, any_missing, X transposed for threads)."""
+        self._mode = "boosting"
+        self._binner = binner
+        self._feature_map = cols
+        from . import screening_split as _ss
+        self._grow_compiled(X_binned, g, h, rows, cols, ctx, ctx["any_missing"], True,
+                            _ss.GRAD_NORMALIZATION == "weighted", ctx["B"], cols)
+        return self
+
+    def _grow_compiled(self, X, g, h, rows, cols, ctx, any_missing, boosting, weighted,
+                       B, fmap) -> None:
+        global _POOL
+        F = len(cols)
         shape = (self.max_leaves + 1, F, B, 3)
         if _POOL is None or _POOL.shape != shape:
             _POOL = np.empty(shape)
         P = self.params
         mode = (0 if weighted else 1) if boosting else 2
+        nt = _resolve_threads(self.n_jobs, F * B)
+        par = nt > 1 and not FULL_DIAGNOSTICS
+        if par:
+            _numba_set_threads(nt)
+            Xt = None if ctx is None else ctx.get("Xt")
+            if Xt is None:
+                Xt = np.ascontiguousarray(X.T)
+                if ctx is not None:
+                    ctx["Xt"] = Xt
+        else:
+            Xt = X[:1].T.copy()          # unused placeholder of the right type
         ni, nfl, leaf_of, diag = _nb.grow_leafwise(
-            X, g, h, int(self.max_leaves), int(min(self.max_depth, 1 << 30)),
+            X, g, h, np.asarray(rows, np.int64), np.asarray(cols, np.int64),
+            int(self.max_leaves), int(min(self.max_depth, 1 << 30)),
             float(self.min_samples_leaf), float(P.lam), P.tau(), P.log_r(),
-            P.gain_mode == "chi2", bool((X < 0).any()), mode,
-            float(getattr(self, "_y_offset", 0.0)), _POOL, FULL_DIAGNOSTICS)
-        fmap = getattr(self, "_feature_map", None)
+            P.gain_mode == "chi2", any_missing, mode,
+            float(getattr(self, "_y_offset", 0.0)), _POOL, FULL_DIAGNOSTICS,
+            Xt, par)
         leaf = ni[:, 8] == 1
         feat = np.where(leaf, -1, ni[:, 2])
         if fmap is not None:
@@ -674,6 +735,23 @@ class ScreeningTree:
         self._diagnostics = PackedDiagnostics(diag, ni[:, 0], ni[:, 1], int((B - 1) * F))
         self._parent = ni[:, 7].copy()
         self._train_leaf_of = leaf_of
+
+    def full_train_predictions(self, X_binned) -> np.ndarray:
+        """Predictions for every row of X_binned after fit_compiled: the
+        rows the tree was grown on from the routing done during growth, the
+        others by traversal. Equals predict_binned(X_binned)."""
+        if self.__dict__.get("_packed") is None:       # pruned / materialised
+            return self.predict_binned(X_binned)
+        feat, _thr, left, right, ddir, leaf, val = self._node_arrays()
+        lo = self._train_leaf_of
+        out = np.empty(len(X_binned), np.float32)
+        seen = lo >= 0
+        out[seen] = val[lo[seen]]
+        others = np.flatnonzero(~seen)
+        if len(others):
+            sbin = np.maximum(self._packed["ni"][:, 3], 0)
+            _nb.predict_rows(X_binned, others, feat, sbin, left, right, ddir, leaf, val, out)
+        return out
 
     # ------------------------------------------------------------------ #
     # Node storage: a list of _Node, or (compiled growth) packed arrays    #

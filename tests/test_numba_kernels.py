@@ -127,3 +127,22 @@ def test_light_diagnostics_same_tree_and_counts(monkeypatch):
            [(d.node_id, d.n_accepted, d.rho_max, d.split_found) for d in d_light]
     assert any(d.n_accepted > 0 and np.isfinite(d.rho_median) for d in d_full)
     assert all(np.isnan(d.rho_median) for d in d_light)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_threads_do_not_change_the_model(missing):
+    """n_jobs only splits features across threads; trees and diagnostics
+    are identical for any thread count."""
+    rng = np.random.default_rng(9)
+    X = rng.normal(size=(1500, 30))        # 30 x 255 cells: threads are used
+    if missing:
+        X[rng.random(X.shape) < 0.05] = np.nan
+    y = (np.nan_to_num(X[:, 0]) + np.sin(np.nan_to_num(X[:, 1])) + 0.5 * rng.normal(size=1500)).astype(np.float32)
+    out = []
+    for nj in (1, 3, None):
+        m = ScreeningBooster(n_estimators=15, n_jobs=nj).fit(X[:1000], y[:1000])
+        out.append((m.predict(X[1000:]),
+                    [(d.node_id, d.n_accepted, d.rho_max) for t in m.round_diagnostics_ for d in t.nodes]))
+    for p, d in out[1:]:
+        np.testing.assert_array_equal(p, out[0][0])
+        assert d == out[0][1]
