@@ -152,3 +152,36 @@ def test_booster_input_checks():
     Xi = X.copy(); Xi[0, 0] = np.inf
     with pytest.raises(ValueError):
         ScreeningBooster(**FAST).fit(Xi, y)
+
+
+# ---------------------------------------------------------- feature importance
+@pytest.mark.parametrize("kw", [dict(), dict(tree_type="oblivious"), dict(growth="depthwise"),
+                                dict(subsample=1.0, colsample_bytree=1.0)])
+def test_feature_importances(kw):
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(1500, 6))
+    y = 3 * X[:, 0] + np.sin(2 * X[:, 1]) + 0.3 * rng.normal(size=1500)
+    m = ScreeningBooster(n_estimators=60, learning_rate=0.1, **kw).fit(X, y)
+    fi = m.feature_importances_
+    assert fi.shape == (6,) and abs(fi.sum() - 1) < 1e-9
+    assert fi.argmax() == 0 and fi[1] > fi[2:].max()
+    sp = m.feature_importance("split")
+    n_splits = sum(len(t.split_stats()[0]) for t in m.trees_)
+    assert sp.sum() == n_splits
+    with pytest.raises(ValueError):
+        m.feature_importance("cover")
+
+
+def test_feature_importances_estimator_and_select_from_model():
+    from sklearn.feature_selection import SelectFromModel
+    rng = np.random.default_rng(4)
+    X = rng.normal(size=(1000, 8))
+    y = (X[:, 2] + X[:, 5] > 0).astype(int)
+    clf = ScreeningClassifier(**FAST).fit(X, y)
+    assert set(np.argsort(clf.feature_importances_)[-2:]) == {2, 5}
+    sel = SelectFromModel(ScreeningClassifier(**FAST), max_features=2, threshold=-np.inf).fit(X, y)
+    assert set(np.flatnonzero(sel.get_support())) == {2, 5}
+    # multiclass: importances pooled over the per-class trees
+    y3 = np.digitize(X[:, 1], [-0.5, 0.5])
+    mc = ScreeningClassifier(**FAST).fit(X, y3)
+    assert mc.feature_importances_.argmax() == 1

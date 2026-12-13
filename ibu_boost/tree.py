@@ -881,6 +881,14 @@ class ScreeningTree:
             active = ~leaf[node]
         return val[node]
 
+    def split_stats(self) -> tuple[np.ndarray, np.ndarray]:
+        """(feature, screened gain) of every split of the tree; features are
+        column indices of the X given to the booster."""
+        feat, _thr, _l, _r, _d, leaf, _v = self._node_arrays()
+        gain = self._gain_array()
+        inner = ~leaf
+        return feat[inner].astype(np.int64), gain[inner].astype(np.float64)
+
     def _gain_array(self) -> np.ndarray:
         pk = self.__dict__.get("_packed")
         if pk is not None:

@@ -572,6 +572,30 @@ class ScreeningBooster:
     # Diagnostics helpers                                                  #
     # ------------------------------------------------------------------ #
 
+    def feature_importance(self, importance_type: str = "gain") -> np.ndarray:
+        """Per-feature importance over all trees, shape (n_features_in_,).
+
+        "gain": total screened split gain (the standardised gain the
+        screening threshold is applied to, i.e. in units of the node's
+        gradient variance); "split": number of splits on the feature."""
+        if importance_type not in ("gain", "split"):
+            raise ValueError(f"importance_type must be 'gain' or 'split', got {importance_type!r}")
+        if not self.trees_:
+            raise ValueError("the model is not fitted")
+        F = self.n_features_in_
+        imp = np.zeros(F)
+        for tree in self.trees_:
+            f, g = tree.split_stats()
+            imp += np.bincount(f, g if importance_type == "gain" else None, minlength=F)[:F]
+        return imp
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """Total split gain per feature, normalised to sum to 1."""
+        imp = self.feature_importance("gain")
+        tot = imp.sum()
+        return imp / tot if tot > 0 else imp
+
     def accept_rates(self) -> np.ndarray:
         """Root/level-0 accept_rate for each boosting round. Shape: (n_estimators,)."""
         rates = []

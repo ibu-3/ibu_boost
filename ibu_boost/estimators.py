@@ -195,6 +195,13 @@ class _ScreeningEstimator(_Base):
         return self.booster_.best_iteration_
 
     @property
+    def feature_importances_(self) -> np.ndarray:
+        """Total screened split gain per feature, normalised to sum to 1
+        (``booster_.feature_importance("split")`` gives split counts)."""
+        self._check_fitted()
+        return self.booster_.feature_importances_
+
+    @property
     def n_trees_(self) -> int:
         self._check_fitted()
         return len(self.booster_.trees_)
