@@ -81,6 +81,18 @@ print(f"RMSE: {rmse:.4f}")
 print(f"Mean accept_rate: {model.mean_accept_rate():.1%}")
 ```
 
+scikit-learn estimators (v0.10.0) pass sklearn's `check_estimator` and work
+with `cross_val_score`, `GridSearchCV`, `Pipeline` and `clone`; pandas
+DataFrames are accepted as-is:
+
+```python
+from ibu_boost import ScreeningClassifier, ScreeningRegressor
+
+clf = ScreeningClassifier().fit(X_tr, y_tr)   # any labels; 3+ classes -> softmax
+proba = clf.predict_proba(X_te)               # [n, n_classes]
+reg = ScreeningRegressor().fit(df_tr, y_tr)   # DataFrame; names in feature_names_in_
+```
+
 ## Benchmarks
 
 All benchmarks use matched hyperparameters across models:
@@ -303,6 +315,14 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
   picks the higher gain.
 - **Binary classification** (`objective="binary"`): log-loss with
   sigmoid output.
+- **Multiclass** (`objective="multiclass"`, y in 0..K-1): softmax
+  cross-entropy, one tree per class per round. On digits, wine, a
+  5-class synthetic set and a 20k covertype sample it has lower log-loss
+  and higher accuracy than LightGBM / XGBoost defaults
+  (`benchmarks/bench_multiclass.py`), at K x the fit time.
+- **scikit-learn API**: `ScreeningRegressor` / `ScreeningClassifier`
+  (pass `check_estimator`), pandas DataFrame input (numeric, bool and
+  nullable columns; `feature_names_in_`).
 - **Screening diagnostics**: `model.mean_accept_rate()` reports the
   fraction of split candidates accepted. Useful for catching
   over-rejection (all splits killed → tree degenerates to root) and
@@ -332,7 +352,7 @@ ScreeningBooster(
     num_bins        = 255,          # greedy equal-count bins per feature
     params          = None,         # chi2 screening, c=4 (c=2 for oblivious); or "auto"
     tree_type       = "non_oblivious",  # or "oblivious"
-    objective       = "regression", # or "binary"
+    objective       = "regression", # or "binary", "multiclass"
     device          = "cpu",        # or "cuda"
     growth          = None,         # "leafwise" (best-first) or "depthwise"
     max_leaves      = 63,           # leafwise leaf budget
@@ -397,6 +417,7 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.7.0: Tuning-free defaults, chosen on DEV, validated on 17 held-out datasets | ✅ |
 | v0.8.0: numba CPU kernels — default fit 43 s → 3.8 s median, accuracy unchanged | ✅ |
 | v0.9.0: leaner split search, no subsample copies, `n_jobs` threads — 2.1 s single-thread, 1.35 s default | ✅ |
+| v0.10.0: scikit-learn estimators, pandas input, multiclass (softmax) | ✅ |
 
 ## License
 

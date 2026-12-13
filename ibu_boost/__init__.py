@@ -20,6 +20,7 @@ Triton-accelerated path (requires [triton] extra):
 from .binning import Binner
 from .booster import ScreeningBooster
 from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
+from .estimators import ScreeningClassifier, ScreeningRegressor
 from .oblivious_tree import ObliviousTree
 from .param_search import ScreeningParamSearch
 from .screening_split import (
@@ -35,6 +36,8 @@ __all__ = [
     "ScreeningDiagnostics",
     "ScreeningParams",
     "ScreeningBooster",
+    "ScreeningClassifier",
+    "ScreeningRegressor",
     "ObliviousTree",
     "ScreeningParamSearch",
     "ScreeningTree",
@@ -45,7 +48,7 @@ __all__ = [
     "build_missing_stats_triton",
 ]
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 
 def __getattr__(name: str):
