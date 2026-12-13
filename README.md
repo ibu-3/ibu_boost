@@ -44,10 +44,21 @@ pip install "ibu-boost[triton]"  # GPU 版（CUDA。Windows では triton-window
 ```python
 from ibu_boost import ScreeningBooster
 
-model = ScreeningBooster()                      # 回帰。二値分類は objective="binary"
+model = ScreeningBooster()                      # 回帰。分類は objective="binary" / "multiclass"
 model.fit(X_train, y_train)
-pred = model.predict(X_test)          # 二値分類なら predict_proba()
+pred = model.predict(X_test)          # 分類なら predict_proba()
 print(model.mean_accept_rate())       # スクリーニングを通過した候補の割合
+```
+
+scikit-learn 形式のクラスもあります（v0.10.0）。`cross_val_score`、`GridSearchCV`、`Pipeline`、`clone` で
+そのまま使え、sklearn の標準検査（`check_estimator`）をすべて通ります。pandas の DataFrame もそのまま渡せます。
+
+```python
+from ibu_boost import ScreeningClassifier, ScreeningRegressor
+
+clf = ScreeningClassifier().fit(X_train, y_train)   # ラベルは文字列でも可、3クラス以上は softmax
+proba = clf.predict_proba(X_test)                    # [n, クラス数]
+reg = ScreeningRegressor().fit(df_train, y_train)    # DataFrame（列名は feature_names_in_ に保存）
 ```
 
 **既定値（v0.7.0）**: 葉優先で葉63枚までの木を1000本、学習率 0.03、スクリーニング閾値 c=4、
@@ -114,7 +125,9 @@ XGBoost には勝ち越します（25勝8敗、p=0.02）。
 - **絶対閾値による分割の打ち切り**: ρ がすべて 0 なら、そのノードは葉になる
 - **2種類の木**: 通常の木と、oblivious 木（CatBoost 型の対称木）
 - **欠損値**: 欠損を左右どちらへ送るかを分割ごとに学習（XGBoost と同じ方式）
-- **目的関数**: 回帰（MSE）と二値分類（log-loss）
+- **目的関数**: 回帰（MSE）、二値分類（log-loss）、多クラス分類（softmax。1ラウンドにクラスごとに1本）
+- **scikit-learn 互換**: `ScreeningRegressor` / `ScreeningClassifier`。pandas の DataFrame 入力（数値・bool・欠損ありの整数/小数列）
+- **特徴量重要度**: `feature_importances_`（スクリーニングにかけた標準化 gain の合計を正規化）、`feature_importance("split")`（分割回数）
 - **診断**: `mean_accept_rate()` で、スクリーニングが効きすぎていないか・効いていないかを確認できる
 - **`ScreeningParamSearch`**: `(s_w, s_r)` を K-fold のグリッドサーチで調整する
 - **numba CPU カーネル**: ヒストグラム作成・分割探索・木の成長・予測をコンパイルして実行する（`IBU_BOOST_NO_NUMBA=1` で NumPy 版）。`n_jobs` でマルチスレッド

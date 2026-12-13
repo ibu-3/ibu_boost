@@ -10,6 +10,9 @@ Supported objectives:
   "regression"  MSE: g = y_pred − y,  h = 1
   "binary"      Log-loss: g = sigmoid(y_pred) − y,  h = p(1−p)
                 Predictions in log-odds space; predict_proba() returns sigmoid.
+  "multiclass"  Softmax cross-entropy over K classes (y = 0..K-1): one tree
+                per class per round, g_k = p_k − [y = k], h_k = p_k(1−p_k).
+                predict() returns [n, K] raw scores, predict_proba() softmax.
 
 Supported tree types:
   "non_oblivious"  ScreeningTree (M1/M2 default, per-node independent screening)
@@ -29,6 +32,47 @@ from .diagnostics import ScreeningDiagnostics
 from .oblivious_tree import ObliviousTree
 from .screening_split import ScreeningParams
 from .tree import ScreeningTree
+
+
+def _as_matrix(X, feature_names=None, what="X"):
+    """X (NumPy array, pandas DataFrame or anything array-like) -> float64
+    [N, F] matrix and its column names (None if X has none).
+
+    DataFrames: numeric, bool and nullable (pd.NA -> NaN) columns are
+    accepted; other dtypes raise TypeError. If feature_names is given (the
+    names seen in fit), a DataFrame must have exactly these columns in this
+    order."""
+    names = None
+    if hasattr(X, "columns") and hasattr(X, "dtypes"):          # pandas DataFrame
+        names = np.asarray([str(c) for c in X.columns], dtype=object)
+        bad = [str(c) for c, dt in zip(X.columns, X.dtypes)
+               if not (getattr(dt, "kind", "O") in "biuf" or str(dt).lower() in
+                       ("boolean", "int8", "int16", "int32", "int64", "uint8", "uint16",
+                        "uint32", "uint64", "float32", "float64"))]
+        if bad:
+            raise TypeError(
+                f"{what}: columns {bad[:5]} are not numeric; encode them first "
+                "(e.g. pandas category -> .cat.codes, with -1 replaced by NaN)")
+        if feature_names is not None and (
+                len(names) != len(feature_names) or (names != feature_names).any()):
+            raise ValueError(
+                f"{what}: feature names differ from those seen in fit "
+                f"(fit: {list(feature_names)[:5]}..., got: {list(names)[:5]}...)")
+        X = X.to_numpy(dtype=np.float64, na_value=np.nan)
+    X = np.asarray(X, dtype=np.float64)
+    if X.ndim != 2:
+        raise ValueError(f"{what} must be 2-dimensional, got shape {X.shape}")
+    if np.isinf(X).any():
+        raise ValueError(f"{what} contains infinity (NaN is fine: it is treated as missing)")
+    return X, names
+
+
+def _softmax(z: np.ndarray) -> np.ndarray:
+    """Row-wise softmax of [n, K] scores (float64)."""
+    z = z.astype(np.float64)
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -70,8 +114,10 @@ class ScreeningBooster:
         Screening scalars shared across all trees.
     tree_type : {"non_oblivious", "oblivious"}
         Base learner type.
-    objective : {"regression", "binary"}
-        Loss function.
+    objective : {"regression", "binary", "multiclass"}
+        Loss function. "multiclass" expects y in 0..K-1 and grows K trees
+        per round (``trees_`` holds them round by round, class k of round i
+        at index i * K + k).
     device : {"cpu", "cuda"}
         "cuda" routes histogram building and screening through Triton kernels;
         requires torch + triton installed and a CUDA-capable GPU.
@@ -120,7 +166,7 @@ class ScreeningBooster:
         num_bins: int = 255,
         params=None,   # ScreeningParams | None (default) | "auto"
         tree_type: Literal["non_oblivious", "oblivious"] = "non_oblivious",
-        objective: Literal["regression", "binary"] = "regression",
+        objective: Literal["regression", "binary", "multiclass"] = "regression",
         device: str = "cpu",
         auto_grid: Optional[tuple] = None,
         validation_fraction: float = 0.2,
@@ -202,12 +248,17 @@ class ScreeningBooster:
     def fit(self, X: np.ndarray, y: np.ndarray, eval_set=None) -> "ScreeningBooster":
         """eval_set: optional (X_val, y_val); used to choose the threshold each
         round when params="auto" (otherwise ignored)."""
-        X = np.asarray(X, dtype=np.float64)
-        y = np.asarray(y, dtype=np.float32)
+        X, self.feature_names_in_ = _as_matrix(X)
+        self.n_features_in_ = X.shape[1]
+        y = np.asarray(y, dtype=np.float32).ravel()
+        if len(y) != len(X):
+            raise ValueError(f"X has {len(X)} rows but y has {len(y)}")
+        if not np.isfinite(y).all():
+            raise ValueError("y contains NaN or infinity")
 
         X_val = y_val = None
         if eval_set is not None:
-            X_val = np.asarray(eval_set[0], dtype=np.float64)
+            X_val = self._check_X(eval_set[0], "eval_set X")
             y_val = np.asarray(eval_set[1], dtype=np.float32)
         elif self.auto_threshold:
             perm = np.random.default_rng(self.random_state).permutation(len(X))
@@ -215,6 +266,7 @@ class ScreeningBooster:
             vi, ti = perm[:n_val], perm[n_val:]
             X_val, y_val, X, y = X[vi], y[vi], X[ti], y[ti]
 
+        K = 1
         if self.objective == "regression":
             self.base_score_ = float(np.mean(y))
             y_pred = np.full(len(y), self.base_score_, dtype=np.float32)
@@ -222,8 +274,25 @@ class ScreeningBooster:
             p_mean = float(np.clip(np.mean(y), 1e-6, 1 - 1e-6))
             self.base_score_ = float(np.log(p_mean / (1.0 - p_mean)))
             y_pred = np.full(len(y), self.base_score_, dtype=np.float32)
+        elif self.objective == "multiclass":
+            if (y < 0).any() or (y != np.round(y)).any():
+                raise ValueError("multiclass: y must hold class indices 0..K-1")
+            K = int(y.max()) + 1
+            if K < 2:
+                raise ValueError("multiclass needs at least two classes")
+            if self.auto_threshold:
+                raise NotImplementedError("params='auto' is not supported with objective='multiclass'")
+            if self.device == "cuda" and self.tree_type == "non_oblivious":
+                raise NotImplementedError("objective='multiclass' runs on device='cpu' for ordinary trees")
+            prior = np.clip(np.bincount(y.astype(np.int64), minlength=K) / len(y), 1e-6, None)
+            logp = np.log(prior)
+            self.base_score_ = (logp - logp.mean()).astype(np.float64)
+            y_pred = np.tile(self.base_score_.astype(np.float32), (len(y), 1))
+            if y_val is not None and ((y_val < 0) | (y_val >= K) | (y_val != np.round(y_val))).any():
+                raise ValueError("multiclass: eval_set y must hold class indices 0..K-1")
         else:
             raise ValueError(f"Unknown objective: {self.objective!r}")
+        self.n_classes_ = K if self.objective == "multiclass" else None
 
         # Fit binner and bin X once; reuse every round.
         self._binner = Binner(self.num_bins)
@@ -241,7 +310,8 @@ class ScreeningBooster:
         self.thresholds_ = []
         self.eval_loss_ = []
         if X_val is not None:
-            val_pred = np.full(len(y_val), self.base_score_, dtype=np.float32)
+            val_pred = (np.full(len(y_val), self.base_score_, dtype=np.float32) if K == 1 else
+                        np.tile(self.base_score_.astype(np.float32), (len(y_val), 1)))
         if self.auto_threshold:
             self.best_thresholds_ = []
         es = self.early_stopping_rounds if X_val is not None else None
@@ -272,80 +342,96 @@ class ScreeningBooster:
         for _ in range(self.n_estimators):
             g_gpu = h_gpu = None
             if gpu_loop:
-                g = h = None
+                G = H = None
                 g_gpu, h_gpu = self._gradients_torch(y_t, y_pred_t)
             else:
-                g, h = self._gradients(y, y_pred)
-                if self.device == "cuda":   # oblivious: upload g/h once per round
+                G, H = self._gradients(y, y_pred)       # [N], or [K, N] for multiclass
+
+            # one row / column draw per round, shared by the round's K trees
+            rows, cols = self._draw_subsample(rng_sub, *X_binned.shape)
+            for k in range(K):
+                g = G if (K == 1 or G is None) else G[k]
+                h = H if (K == 1 or H is None) else H[k]
+                if self.device == "cuda" and not gpu_loop:   # oblivious: upload g/h once per tree
                     import torch
                     g_gpu = torch.from_numpy(g).cuda()
                     h_gpu = torch.from_numpy(h).cuda()
+                yp = y_pred if K == 1 else y_pred[:, k]
 
-            tree = self._make_tree()
-            rows, cols = self._draw_subsample(rng_sub, *X_binned.shape)
-            if fast:
-                tree.fit_compiled(X_binned, g, h, all_rows if rows is None else rows,
-                                  all_cols if cols is None else cols, self._binner, ctx)
-            elif rows is None and cols is None:
-                tree.fit_gradients(
-                    X, g, h,
-                    binner=self._binner,
-                    X_binned=X_binned,
-                    X_gpu=X_gpu,
-                    g_gpu=g_gpu,
-                    h_gpu=h_gpu,
-                )
-            else:
-                r_ = slice(None) if rows is None else rows
-                c_ = slice(None) if cols is None else cols
-                Xb_s = X_binned[r_][:, c_]
-                Xg_s = gs = hs = None
-                if self.device == "cuda":
-                    import torch
-                    rt = torch.arange(len(X_binned), device="cuda") if rows is None else torch.from_numpy(rows).cuda()
-                    ct = torch.arange(X_binned.shape[1], device="cuda") if cols is None else torch.from_numpy(cols).cuda()
-                    Xg_s = X_gpu[rt][:, ct].contiguous()
-                    gs, hs = g_gpu[rt].contiguous(), h_gpu[rt].contiguous()
-                tree.fit_gradients(
-                    None, None if g is None else g[r_], None if h is None else h[r_],
-                    binner=self._binner, X_binned=np.ascontiguousarray(Xb_s),
-                    X_gpu=Xg_s, g_gpu=gs, h_gpu=hs, feature_map=cols,
-                )
+                tree = self._make_tree()
+                if fast:
+                    tree.fit_compiled(X_binned, g, h, all_rows if rows is None else rows,
+                                      all_cols if cols is None else cols, self._binner, ctx)
+                elif rows is None and cols is None:
+                    tree.fit_gradients(
+                        X, g, h,
+                        binner=self._binner,
+                        X_binned=X_binned,
+                        X_gpu=X_gpu,
+                        g_gpu=g_gpu,
+                        h_gpu=h_gpu,
+                    )
+                else:
+                    r_ = slice(None) if rows is None else rows
+                    c_ = slice(None) if cols is None else cols
+                    Xb_s = X_binned[r_][:, c_]
+                    Xg_s = gs = hs = None
+                    if self.device == "cuda":
+                        import torch
+                        rt = torch.arange(len(X_binned), device="cuda") if rows is None else torch.from_numpy(rows).cuda()
+                        ct = torch.arange(X_binned.shape[1], device="cuda") if cols is None else torch.from_numpy(cols).cuda()
+                        Xg_s = X_gpu[rt][:, ct].contiguous()
+                        gs, hs = g_gpu[rt].contiguous(), h_gpu[rt].contiguous()
+                    tree.fit_gradients(
+                        None, None if g is None else g[r_], None if h is None else h[r_],
+                        binner=self._binner, X_binned=np.ascontiguousarray(Xb_s),
+                        X_gpu=Xg_s, g_gpu=gs, h_gpu=hs, feature_map=cols,
+                    )
 
-            if self.auto_threshold:
-                val_pred = self._choose_and_prune(tree, X_val, y_val, val_pred)
-            elif X_val is not None:
-                val_pred = (val_pred + self.learning_rate * tree.predict(X_val)).astype(np.float32)
+                if self.auto_threshold:
+                    val_pred = self._choose_and_prune(tree, X_val, y_val, val_pred)
+                elif X_val is not None:
+                    upd_v = self.learning_rate * tree.predict(X_val)
+                    if K == 1:
+                        val_pred = (val_pred + upd_v).astype(np.float32)
+                    else:
+                        val_pred[:, k] = (val_pred[:, k] + upd_v).astype(np.float32)
+
+                self.trees_.append(tree)
+                self.round_diagnostics_.append(tree.diagnostics)
+                # Training-set predictions come from the routing done during fit
+                # (no per-round re-traversal of X).
+                if fast:
+                    yp = (yp + self.learning_rate * tree.full_train_predictions(X_binned)
+                          ).astype(np.float32)
+                elif rows is not None or cols is not None:     # tree saw a subsample
+                    upd = self.learning_rate * tree.predict_binned(X_binned)
+                    if gpu_loop:
+                        y_pred_t += torch.from_numpy(upd.astype(np.float32)).cuda()
+                    else:
+                        yp = (yp + upd).astype(np.float32)
+                elif gpu_loop:
+                    y_pred_t += self.learning_rate * tree.train_predictions_gpu()
+                else:
+                    yp = yp + self.learning_rate * tree.train_predictions(len(y))
+                if K == 1:
+                    y_pred = yp
+                else:
+                    y_pred[:, k] = yp
+                tree.release_train_state()
+
+            if X_val is not None and not self.auto_threshold:
                 self.eval_loss_.append(self._loss(y_val, val_pred))
 
-            self.trees_.append(tree)
-            self.round_diagnostics_.append(tree.diagnostics)
-            # Training-set predictions come from the routing done during fit
-            # (no per-round re-traversal of X).
-            if fast:
-                y_pred = (y_pred + self.learning_rate * tree.full_train_predictions(X_binned)
-                          ).astype(np.float32)
-            elif rows is not None or cols is not None:     # tree saw a subsample
-                upd = self.learning_rate * tree.predict_binned(X_binned)
-                if gpu_loop:
-                    y_pred_t += torch.from_numpy(upd.astype(np.float32)).cuda()
-                else:
-                    y_pred = (y_pred + upd).astype(np.float32)
-            elif gpu_loop:
-                y_pred_t += self.learning_rate * tree.train_predictions_gpu()
-            else:
-                y_pred = y_pred + self.learning_rate * tree.train_predictions(len(y))
-            tree.release_train_state()
-
             if es is not None:
-                it = len(self.trees_) - 1
+                it = len(self.trees_) // K - 1
                 if self.eval_loss_[-1] < best_loss - 1e-12:
                     best_loss, self.best_iteration_ = self.eval_loss_[-1], it
                 elif it - self.best_iteration_ >= es:
                     break
 
         if es is not None and self.best_iteration_ is not None:
-            keep = self.best_iteration_ + 1
+            keep = (self.best_iteration_ + 1) * K
             self.trees_ = self.trees_[:keep]
             self.round_diagnostics_ = self.round_diagnostics_[:keep]
 
@@ -354,6 +440,11 @@ class ScreeningBooster:
     def _loss(self, y: np.ndarray, raw: np.ndarray) -> float:
         if self.objective == "regression":
             return float(np.mean((y - raw) ** 2))
+        if self.objective == "multiclass":
+            z = raw.astype(np.float64)
+            z = z - z.max(axis=1, keepdims=True)
+            lse = np.log(np.exp(z).sum(axis=1))
+            return float(np.mean(lse - z[np.arange(len(y)), y.astype(np.int64)]))
         p = np.clip(_sigmoid(raw).astype(np.float64), 1e-7, 1 - 1e-7)
         return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
@@ -387,6 +478,12 @@ class ScreeningBooster:
             g = (p - y).astype(np.float32)
             h = (p * (1.0 - p)).astype(np.float32)
             h = np.clip(h, 1e-6, None)  # avoid h=0 when p→0 or p→1
+        elif self.objective == "multiclass":    # [K, N] (rows contiguous per class)
+            p = _softmax(y_pred).T
+            g = p.copy()
+            g[y.astype(np.int64), np.arange(len(y))] -= 1.0
+            h = np.clip(p * (1.0 - p), 1e-6, None)
+            return np.ascontiguousarray(g, np.float32), np.ascontiguousarray(h, np.float32)
         return g, h
 
     def _draw_subsample(self, rng, n, f):
@@ -440,22 +537,64 @@ class ScreeningBooster:
     # Predict                                                              #
     # ------------------------------------------------------------------ #
 
+    def _check_X(self, X, what="X") -> np.ndarray:
+        """X at predict time: same columns (and names, for DataFrames) as in fit."""
+        X, _ = _as_matrix(X, getattr(self, "feature_names_in_", None), what)
+        nf = getattr(self, "n_features_in_", None)
+        if nf is not None and X.shape[1] != nf:
+            raise ValueError(f"{what} has {X.shape[1]} features, but the model was fitted with {nf}")
+        return X
+
     def predict(self, X: np.ndarray) -> np.ndarray:
         """Return raw scores (log-odds for binary, values for regression)."""
-        X = np.asarray(X, dtype=np.float64)
+        X = self._check_X(X)
+        K = getattr(self, "n_classes_", None)
+        if K:
+            preds = np.tile(np.asarray(self.base_score_, np.float32), (len(X), 1))
+            for i, tree in enumerate(self.trees_):
+                k = i % K
+                preds[:, k] = (preds[:, k] + self.learning_rate * tree.predict(X)).astype(np.float32)
+            return preds
         preds = np.full(len(X), self.base_score_, dtype=np.float32)
         for tree in self.trees_:
             preds = preds + self.learning_rate * tree.predict(X)
         return preds
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
-        """Return class probabilities (binary objective only)."""
-        assert self.objective == "binary", "predict_proba requires objective='binary'"
+        """Class probabilities: P(y = 1) [n] for binary, softmax [n, K] for
+        multiclass."""
+        if self.objective == "multiclass":
+            return _softmax(self.predict(X))
+        assert self.objective == "binary", "predict_proba requires a classification objective"
         return _sigmoid(self.predict(X))
 
     # ------------------------------------------------------------------ #
     # Diagnostics helpers                                                  #
     # ------------------------------------------------------------------ #
+
+    def feature_importance(self, importance_type: str = "gain") -> np.ndarray:
+        """Per-feature importance over all trees, shape (n_features_in_,).
+
+        "gain": total screened split gain (the standardised gain the
+        screening threshold is applied to, i.e. in units of the node's
+        gradient variance); "split": number of splits on the feature."""
+        if importance_type not in ("gain", "split"):
+            raise ValueError(f"importance_type must be 'gain' or 'split', got {importance_type!r}")
+        if not self.trees_:
+            raise ValueError("the model is not fitted")
+        F = self.n_features_in_
+        imp = np.zeros(F)
+        for tree in self.trees_:
+            f, g = tree.split_stats()
+            imp += np.bincount(f, g if importance_type == "gain" else None, minlength=F)[:F]
+        return imp
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """Total split gain per feature, normalised to sum to 1."""
+        imp = self.feature_importance("gain")
+        tot = imp.sum()
+        return imp / tot if tot > 0 else imp
 
     def accept_rates(self) -> np.ndarray:
         """Root/level-0 accept_rate for each boosting round. Shape: (n_estimators,)."""

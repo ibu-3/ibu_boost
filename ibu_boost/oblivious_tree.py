@@ -396,6 +396,12 @@ class ObliviousTree:
     # Predict                                                              #
     # ------------------------------------------------------------------ #
 
+    def split_stats(self) -> tuple[np.ndarray, np.ndarray]:
+        """(feature, screened gain) of every level split (one per level)."""
+        sp = self._level_splits
+        return (np.array([s.feat for s in sp], np.int64),
+                np.array([s.gain for s in sp], np.float64))
+
     def _depth_for_threshold(self, threshold: float) -> int:
         """Levels kept when screening at ``threshold``: growth stops at the
         first level whose split gain is below it."""
