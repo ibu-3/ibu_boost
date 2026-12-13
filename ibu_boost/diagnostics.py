@@ -93,3 +93,49 @@ class ScreeningDiagnostics:
             lines.append("WARNING: root node was rejected — tree has no splits. "
                          "Try reducing s_r or increasing s_w.")
         return "\n".join(lines)
+
+
+class PackedDiagnostics(ScreeningDiagnostics):
+    """ScreeningDiagnostics stored as arrays (compiled tree growth); the
+    NodeDiagnostics objects are built on first access to ``nodes``.
+
+    rows: [D, 7] float (node, n_accepted, rho_max, rho_mean, rho_median,
+    split_found, evaluated); depth / n_samples: per node id.
+    """
+
+    def __init__(self, rows, depth, n_samples, n_candidates: int):
+        self._rows = rows
+        self._depth = depth
+        self._n_samples = n_samples
+        self._n_cand = int(n_candidates)
+        self._nodes = None
+
+    @property
+    def nodes(self) -> list[NodeDiagnostics]:
+        if self._nodes is None:
+            nc = self._n_cand
+            out = []
+            for node, n_acc, rmax, rmean, rmed, found, ev in self._rows.tolist():
+                i = int(node)
+                ev = ev > 0
+                n_acc = int(n_acc)
+                out.append(NodeDiagnostics(
+                    node_id=i, depth=int(self._depth[i]), n_samples=int(self._n_samples[i]),
+                    n_candidates=nc if ev else 0, n_accepted=n_acc,
+                    accept_rate=(n_acc / nc if nc > 0 else 0.0) if ev else 0.0,
+                    rho_max=rmax, rho_mean=rmean, rho_median=rmed, split_found=bool(found)))
+            self._nodes = out
+        return self._nodes
+
+    @nodes.setter
+    def nodes(self, value) -> None:
+        self._nodes = value
+
+    @property
+    def root_accept_rate(self) -> Optional[float]:
+        if self._nodes is not None or len(self._rows) == 0:
+            return ScreeningDiagnostics.root_accept_rate.fget(self)
+        node, n_acc, *_rest, ev = self._rows[0]      # the root is recorded first
+        if int(node) != 0:
+            return ScreeningDiagnostics.root_accept_rate.fget(self)
+        return (n_acc / self._n_cand if self._n_cand > 0 else 0.0) if ev > 0 else 0.0

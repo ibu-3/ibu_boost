@@ -22,7 +22,7 @@ from typing import Optional
 import numpy as np
 
 from .binning import Binner
-from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
+from .diagnostics import NodeDiagnostics, PackedDiagnostics, ScreeningDiagnostics
 from .screening_split import (
     ScreeningParams,
     best_split_numpy,
@@ -37,6 +37,10 @@ USE_NUMBA: bool = True
 #: growth="leafwise" with numba: grow each tree in one compiled call (False:
 #: the Python loop with the numba kernels; same result, kept as reference).
 USE_COMPILED_GROWER: bool = True
+#: Compiled path: also record rho_mean / rho_median per node (costs an exp per
+#: accepted candidate plus a median; ~half of split-search time). Otherwise
+#: they are NaN; n_accepted, accept_rate and rho_max are always exact.
+FULL_DIAGNOSTICS: bool = False
 _POOL = None    # histogram scratch reused across trees by the compiled grower
 
 _TRITON_AVAILABLE: bool | None = None   # cached after first check
@@ -141,6 +145,7 @@ class ScreeningTree:
         self._device = device
 
         self._binner: Optional[Binner] = None
+        self._packed = None              # compiled growth: node arrays
         self._nodes: list[_Node] = []
         self._diagnostics: Optional[ScreeningDiagnostics] = None
         self._X_gpu = None   # pre-loaded CUDA tensor (int32 binned X)
@@ -411,7 +416,7 @@ class ScreeningTree:
                     raw[0], raw[1], raw[2], np.ascontiguousarray(nk), np.ascontiguousarray(Gk),
                     np.ascontiguousarray(Hk), np.asarray(a, np.float64), np.asarray(c, np.float64),
                     np.asarray(b, np.float64), float(P.lam), P.tau(), P.log_r(),
-                    P.gain_mode == "chi2", float(msl), any_missing)
+                    P.gain_mode == "chi2", float(msl), any_missing, FULL_DIAGNOSTICS)
                 feat_h, bin_h, gain_h, dd_h, nl_h, acc_h = o[0], o[1], o[2], o[3], o[4], o[5] > 0
                 diag = [(int(o[7, i]), float(o[8, i]), float(o[9, i]), float(o[10, i]))
                         for i in range(K)]
@@ -640,7 +645,7 @@ class ScreeningTree:
         (bit-identical to the Python loop with the numba kernels)."""
         global _POOL
         N, F = X.shape
-        shape = (self.max_leaves + 1, 3, F, B)
+        shape = (self.max_leaves + 1, F, B, 3)
         if _POOL is None or _POOL.shape != shape:
             _POOL = np.empty(shape)
         P = self.params
@@ -649,38 +654,59 @@ class ScreeningTree:
             X, g, h, int(self.max_leaves), int(min(self.max_depth, 1 << 30)),
             float(self.min_samples_leaf), float(P.lam), P.tau(), P.log_r(),
             P.gain_mode == "chi2", bool((X < 0).any()), mode,
-            float(getattr(self, "_y_offset", 0.0)), _POOL)
+            float(getattr(self, "_y_offset", 0.0)), _POOL, FULL_DIAGNOSTICS)
         fmap = getattr(self, "_feature_map", None)
-        nodes = []
-        for i in range(len(ni)):
-            depth, n, feat, sbin, dd, left, right, _par, is_leaf = (int(v) for v in ni[i])
-            nd = _Node(node_id=i, depth=depth, n_samples=n,
-                       is_leaf=bool(is_leaf), leaf_value=float(nfl[i, 0]))
-            if not is_leaf:
-                nd.split_feature = feat if fmap is None else int(fmap[feat])
-                nd.split_bin = sbin
-                nd.split_threshold = self._binner.threshold(nd.split_feature, sbin)
-                nd.default_dir = dd
-                nd.split_gain = float(nfl[i, 1])
-                nd.left_child, nd.right_child = left, right
-            nodes.append(nd)
-        self._nodes = nodes
+        leaf = ni[:, 8] == 1
+        feat = np.where(leaf, -1, ni[:, 2])
+        if fmap is not None:
+            feat = np.where(leaf, -1, fmap[np.maximum(feat, 0)])
+        thr = np.full(len(ni), np.nan)
+        if (~leaf).any():
+            thr[~leaf] = self._binner.thresholds(feat[~leaf], ni[~leaf, 3])
+        val = nfl[:, 0].copy()
+        if self.shrinkage > 0:
+            val = _nb.shrink_values(ni[:, 7], nfl[:, 1], val, float(self.shrinkage))
+        # Nodes stay as arrays; _Node objects are only built if something
+        # asks for self._nodes (see _nodes property).
+        self._packed = dict(ni=ni, val=val, gain=nfl[:, 1], feat=feat, thr=thr)
+        self._nodes_list = None
         self._arrays = None
-        n_cand = int((B - 1) * F)
-        self._diagnostics = ScreeningDiagnostics()
-        for node, n_acc, rmax, rmean, rmed, found, evaluated in diag:
-            nd = nodes[int(node)]
-            ev = evaluated > 0
-            self._diagnostics.nodes.append(NodeDiagnostics(
-                node_id=nd.node_id, depth=nd.depth, n_samples=nd.n_samples,
-                n_candidates=n_cand if ev else 0, n_accepted=int(n_acc),
-                accept_rate=(int(n_acc) / n_cand if n_cand > 0 else 0.0) if ev else 0.0,
-                rho_max=float(rmax), rho_mean=float(rmean), rho_median=float(rmed),
-                split_found=bool(found)))
+        self._diagnostics = PackedDiagnostics(diag, ni[:, 0], ni[:, 1], int((B - 1) * F))
         self._parent = ni[:, 7].copy()
         self._train_leaf_of = leaf_of
-        if self.shrinkage > 0:
-            self._apply_shrinkage(self.shrinkage)
+
+    # ------------------------------------------------------------------ #
+    # Node storage: a list of _Node, or (compiled growth) packed arrays    #
+    # ------------------------------------------------------------------ #
+
+    @property
+    def _nodes(self) -> list:
+        if self.__dict__.get("_nodes_list") is None:
+            pk = self.__dict__.get("_packed")
+            self._nodes_list = [] if pk is None else self._unpack_nodes(pk)
+            self._packed = None          # the list is the truth from now on
+        return self._nodes_list
+
+    @_nodes.setter
+    def _nodes(self, value) -> None:
+        self._nodes_list = value
+        self._packed = None
+
+    @staticmethod
+    def _unpack_nodes(pk) -> list:
+        ni = pk["ni"].tolist(); val = pk["val"].tolist(); gain = pk["gain"].tolist()
+        feat = pk["feat"].tolist(); thr = pk["thr"].tolist()
+        nodes = []
+        for i, (depth, n, _f, sbin, dd, left, right, _p, is_leaf) in enumerate(ni):
+            nd = _Node(node_id=i, depth=depth, n_samples=n,
+                       is_leaf=bool(is_leaf), leaf_value=val[i])
+            if not is_leaf:
+                nd.split_feature = feat[i]; nd.split_bin = sbin
+                nd.split_threshold = thr[i]; nd.default_dir = dd
+                nd.split_gain = gain[i]
+                nd.left_child, nd.right_child = left, right
+            nodes.append(nd)
+        return nodes
 
     def _apply_shrinkage(self, k: float) -> None:
         """Shrink each split's effect by max(0, 1 − k/x), top-down."""
@@ -698,6 +724,13 @@ class ScreeningTree:
 
     def _node_arrays(self):
         """Flatten the node list into arrays indexed by node_id (cached)."""
+        pk = self.__dict__.get("_packed")
+        if getattr(self, "_arrays", None) is None and pk is not None:
+            ni = pk["ni"]
+            leaf = ni[:, 8] == 1
+            self._arrays = (np.maximum(pk["feat"], 0), np.nan_to_num(pk["thr"], nan=0.0),
+                            np.maximum(ni[:, 5], 0), np.maximum(ni[:, 6], 0),
+                            ni[:, 4] == 1, leaf, pk["val"].astype(np.float32))
         if getattr(self, "_arrays", None) is None:
             n = max(nd.node_id for nd in self._nodes) + 1
             feat = np.zeros(n, np.int64); thr = np.zeros(n, np.float64)
@@ -748,10 +781,14 @@ class ScreeningTree:
         """Predict from already-binned features (same routing as training:
         bin > split_bin -> right, missing bin -> default direction)."""
         feat, _thr, left, right, ddir, leaf, val = self._node_arrays()
-        sbin = np.zeros(len(leaf), np.int64)
-        for nd in self._nodes:
-            if not nd.is_leaf:
-                sbin[nd.node_id] = nd.split_bin
+        pk = self.__dict__.get("_packed")
+        if pk is not None:
+            sbin = np.maximum(pk["ni"][:, 3], 0)
+        else:
+            sbin = np.zeros(len(leaf), np.int64)
+            for nd in self._nodes:
+                if not nd.is_leaf:
+                    sbin[nd.node_id] = nd.split_bin
         if _nb.AVAILABLE and USE_NUMBA:
             return _nb.predict_tree(np.ascontiguousarray(X_binned), True, feat, _thr, sbin,
                                     left, right, ddir, leaf, val)
@@ -767,6 +804,9 @@ class ScreeningTree:
         return val[node]
 
     def _gain_array(self) -> np.ndarray:
+        pk = self.__dict__.get("_packed")
+        if pk is not None:
+            return np.where(pk["ni"][:, 8] == 1, np.inf, pk["gain"])
         n = max(nd.node_id for nd in self._nodes) + 1
         gain = np.full(n, np.inf)
         for nd in self._nodes:
@@ -804,6 +844,9 @@ class ScreeningTree:
 
     def _resolved_leaf_values(self) -> np.ndarray:
         """Value per original node id of the leaf it ends in after prune()."""
+        pk = self.__dict__.get("_packed")
+        if pk is not None:                   # never pruned: every node is its own
+            return pk["val"].astype(np.float32)
         M = len(self._parent)
         is_leaf = np.zeros(M, bool); val = np.zeros(M, np.float32)
         for nd in self._nodes:
@@ -846,11 +889,20 @@ class ScreeningTree:
 
     @property
     def n_leaves(self) -> int:
+        pk = self.__dict__.get("_packed")
+        if pk is not None:
+            return int((pk["ni"][:, 8] == 1).sum())
         return sum(1 for n in self._nodes if n.is_leaf)
 
     @property
     def n_nodes(self) -> int:
+        pk = self.__dict__.get("_packed")
+        if pk is not None:
+            return len(pk["ni"])
         return len(self._nodes)
 
     def depth(self) -> int:
+        pk = self.__dict__.get("_packed")
+        if pk is not None:
+            return int(pk["ni"][:, 0].max())
         return max(n.depth for n in self._nodes) if self._nodes else 0

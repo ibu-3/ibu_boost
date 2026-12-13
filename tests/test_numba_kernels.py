@@ -21,13 +21,20 @@ def _data(rng, n, F, B, miss):
 
 
 @pytest.mark.parametrize("miss", [False, True])
-def test_hist_rows_bit_identical(miss):
+def test_hist_rows_exact(miss):
     rng = np.random.default_rng(0)
     X, g, h = _data(rng, 3000, 7, 40, miss)
     lab = rng.integers(0, 3, len(X))
     got = nb.hist_rows(X, g, h, np.arange(len(X)), lab, 3, 40)
-    hG, hH, hC, *_ = build_all_histograms_numpy(X, g, h, lab, 3, 40)
-    np.testing.assert_array_equal(got, np.stack([hG, hH, hC]).astype(np.float64))
+    # reference: sequential float64 bincount over (node, feature, bin)
+    n, F = X.shape
+    flat = (lab[:, None] * F + np.arange(F)) * 40 + X
+    ok = X >= 0
+    ref = [np.bincount(flat[ok], weights=np.broadcast_to(w[:, None], X.shape)[ok].astype(np.float64),
+                       minlength=3 * F * 40) for w in (g, h, np.ones(n))]
+    np.testing.assert_array_equal(got, np.stack(ref).reshape(3, 3, F, 40))
+    hG, *_ = build_all_histograms_numpy(X, g, h, lab, 3, 40)      # NumPy path: float32 of the same
+    np.testing.assert_array_equal(got[0].astype(np.float32), hG)
 
 
 @pytest.mark.parametrize("trial", range(60))
@@ -46,7 +53,7 @@ def test_evaluate_nodes_matches_float64_reference(trial):
     c = rng.normal(size=K) * 0.1 * (trial % 4 == 0)
     msl = [0, 5, 20][trial % 3]
     o = nb.evaluate_nodes(raw[0], raw[1], raw[2], nk, Gk, Hk, a, c, b, 1.0, P.tau(), P.log_r(),
-                          P.gain_mode == "chi2", float(msl), miss)
+                          P.gain_mode == "chi2", float(msl), miss, True)
     rG, rH, rC = raw
     Cm = nk[:, None] - rC.sum(-1); nm = Cm < 0.5
     Gm = Gk[:, None] - rG.sum(-1); Hm = Hk[:, None] - rH.sum(-1)
@@ -98,3 +105,25 @@ def test_compiled_grower_bit_identical_to_loop(kw, monkeypatch):
     ref, dref = fit()
     np.testing.assert_array_equal(fast, ref)
     assert dfast == dref
+
+
+def test_light_diagnostics_same_tree_and_counts(monkeypatch):
+    """FULL_DIAGNOSTICS only adds rho_mean / rho_median; the trees, n_accepted
+    and rho_max are identical without it."""
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(1500, 6))
+    y = (X[:, 0] + np.sin(X[:, 1]) + 0.5 * rng.normal(size=1500)).astype(np.float32)
+
+    def fit(full):
+        monkeypatch.setattr(tree_mod, "FULL_DIAGNOSTICS", full)
+        m = ScreeningBooster(n_estimators=20).fit(X[:1000], y[:1000])
+        nodes = [d for t in m.round_diagnostics_ for d in t.nodes]
+        return m.predict(X[1000:]), nodes
+
+    p_full, d_full = fit(True)
+    p_light, d_light = fit(False)
+    np.testing.assert_array_equal(p_full, p_light)
+    assert [(d.node_id, d.n_accepted, d.rho_max, d.split_found) for d in d_full] == \
+           [(d.node_id, d.n_accepted, d.rho_max, d.split_found) for d in d_light]
+    assert any(d.n_accepted > 0 and np.isfinite(d.rho_median) for d in d_full)
+    assert all(np.isnan(d.rho_median) for d in d_light)

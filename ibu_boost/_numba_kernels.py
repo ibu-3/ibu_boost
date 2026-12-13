@@ -5,10 +5,11 @@ uses the NumPy path. The NumPy path's per-node cost is dominated by the fixed
 overhead of dozens of small array calls; these kernels do the same work in one
 pass per node.
 
-hist_rows reproduces the NumPy histograms bit for bit (sequential float64
-accumulation in row order, rounded to float32). evaluate_nodes does the
-split search in float64 instead of float32, so selections can differ from the
-NumPy path where two candidates tie to float32 precision.
+Histograms are accumulated in float64 (the NumPy path rounds them to
+float32) and the split search runs in float64 (NumPy path: float32), so
+selections can differ from the NumPy path where two candidates are equal to
+float32 precision. The compiled leaf-wise grower and the Python loop over
+these kernels give bit-identical trees.
 """
 
 from __future__ import annotations
@@ -26,13 +27,15 @@ if os.environ.get("IBU_BOOST_NO_NUMBA", "") not in ("1", "true", "True"):
         AVAILABLE = False
 
 if AVAILABLE:
-    njit = _numba.njit(cache=True, nogil=True)
+    # error_model='numpy': x / 0 gives inf / nan (handled) instead of a
+    # per-division exception check, which also blocks vectorisation
+    njit = _numba.njit(cache=True, nogil=True, error_model="numpy")
 
     @njit
     def hist_rows(X, g, h, sel, lab, K, B):
-        """Raw G / H / count histograms [3, K, F, B] (float64 holding float32
-        values) of rows ``sel`` (X row ids) with node slots ``lab``.
-        Missing bins (< 0) are skipped."""
+        """Raw G / H / count histograms [3, K, F, B] (float64, sequential
+        accumulation in row order) of rows ``sel`` (X row ids) with node
+        slots ``lab``. Missing bins (< 0) are skipped."""
         F = X.shape[1]
         acc = np.zeros((3, K, F, B))
         for i in range(sel.shape[0]):
@@ -46,23 +49,37 @@ if AVAILABLE:
                     acc[0, k, f, b] += gi
                     acc[1, k, f, b] += hi
                     acc[2, k, f, b] += 1.0
-        return acc.astype(np.float32).astype(np.float64)
+        return acc
 
     @njit
-    def _eval_one(rG, rH, rC, n, Gt, Ht, ak, ck, bk, lam, tau, log_r,
-                  chi2, msl, any_missing, buf, out, k):
-        """Best screened split of one node from its raw histograms [F, B];
-        writes the 11 outputs of evaluate_nodes to out[:, k]."""
-        F, B = rG.shape
+    def _eval_one(Hs, n, Gt, Ht, ak, ck, bk, lam, tau, log_r,
+                  chi2, msl, any_missing, buf, out, k, work, iwork, full_diag):
+        """Best screened split of one node from its raw histogram Hs [F, B, 3]
+        (G, H, count interleaved); writes the 11 outputs of evaluate_nodes to
+        out[:, k]. work: float64 scratch [6, B]; iwork: int64 scratch [B + 1].
+        full_diag: also compute the mean / median of the positive rho values
+        (exp per accepted candidate + a median; otherwise they are NaN).
+        n_accepted and rho_max are exact either way.
+
+        Per feature: one sequential pass for the prefix sums, one branch-free
+        pass for every candidate's gain (vectorisable), one pass to pick the
+        best and collect rho."""
+        F, B = Hs.shape[0], Hs.shape[1]
+        thr = tau * log_r
+        half_t = 0.5 * thr if thr > 0.0 else 0.0
+        PG = work[0]; PH = work[1]; PC = work[2]; KEY = work[3]; DD = work[4]
         best_key = -np.inf
         bf = -1; bb = -1; bdd = 0; bnl = 0.0; brho = 0.0
         nacc = 0
         rmax = 0.0
         rsum = 0.0
+        kmax = -np.inf
+        REP = iwork            # representative candidate bins of a feature
         for f in range(F):
-            sC = 0.0; sG = 0.0; sH = 0.0
+            sG = 0.0; sH = 0.0; sC = 0.0
             for b in range(B):
-                sC += rC[f, b]; sG += rG[f, b]; sH += rH[f, b]
+                sG += Hs[f, b, 0]; sH += Hs[f, b, 1]; sC += Hs[f, b, 2]
+                PG[b] = sG; PH[b] = sH; PC[b] = sC
             Cm = 0.0; Gm = 0.0; Hm = 0.0
             if any_missing:
                 Cm = n - sC
@@ -77,55 +94,95 @@ if AVAILABLE:
             CT = sC
             parent = GT * GT / (HT + lam)
             scale = 1.0 if chi2 else 1.0 / max(HT, 1.0)
-            GL = 0.0; HL = 0.0; CL = 0.0
-            for b in range(B - 1):
-                GL += ak * (rG[f, b] - ck * rC[f, b])
-                HL += bk * rH[f, b]
-                CL += rC[f, b]
-                GR = GT - GL; HR = HT - HL; CR = CT - CL
-                gA = -np.inf
-                if CL + Cm >= msl and CR >= msl:
-                    gA = ((GL + Gm) ** 2 / (HL + Hm + lam)
-                          + GR * GR / (HR + lam) - parent)
-                gB = -np.inf
-                dd = 0
-                if miss:
-                    if CL >= msl and CR + Cm >= msl:
-                        gB = (GL * GL / (HL + lam)
-                              + (GR + Gm) ** 2 / (HR + Hm + lam) - parent)
-                    if gB > gA:
-                        dd = 1
-                key = (gB if dd == 1 else gA) * scale
-                if not np.isfinite(key):
-                    continue
-                rho = 0.0
-                if key > 0.0:
-                    q = np.exp(min(log_r - key / tau, 50.0))
-                    if q < 1.0:
-                        rho = (1.0 - q) ** 2
-                        buf[nacc] = rho
-                        nacc += 1
-                        rsum += rho
-                        if rho > rmax:
-                            rmax = rho
+            # candidates that can satisfy min_child form a contiguous range
+            # (the left count only grows): [lo, hi]
+            lo = 0
+            while lo < B - 1 and PC[lo] + Cm < msl:
+                lo += 1
+            hi = B - 2
+            while hi >= lo and CT - PC[hi] + Cm < msl:
+                hi -= 1
+            if hi < lo:
+                continue
+            # An empty bin splits like the candidate before it (identical
+            # prefix sums -> identical gain): evaluate one representative per
+            # run, lo and every non-empty bin after it; REP[j] runs to REP[j+1].
+            nrep = 1
+            REP[0] = lo
+            for b in range(lo + 1, hi + 1):
+                if Hs[f, b, 2] != 0.0:
+                    REP[nrep] = b
+                    nrep += 1
+            REP[nrep] = hi + 1
+            if miss:
+                for j in range(nrep):
+                    b = REP[j]
+                    GL = ak * (PG[b] - ck * PC[b]); HL = bk * PH[b]; CL = PC[b]
+                    GR = GT - GL; HR = HT - HL; CR = CT - CL
+                    gA = (GL + Gm) ** 2 / (HL + Hm + lam) + GR * GR / (HR + lam) - parent
+                    gB = GL * GL / (HL + lam) + (GR + Gm) ** 2 / (HR + Hm + lam) - parent
+                    okA = (CL + Cm >= msl) & (CR >= msl)
+                    okB = (CL >= msl) & (CR + Cm >= msl)
+                    gA = gA if okA else -np.inf
+                    gB = gB if okB else -np.inf
+                    useB = gB > gA
+                    DD[j] = 1.0 if useB else 0.0
+                    kk = (gB if useB else gA) * scale
+                    KEY[j] = kk if kk < np.inf else -np.inf     # NaN / +inf -> never
+            else:
+                for j in range(nrep):
+                    b = REP[j]
+                    GL = ak * (PG[b] - ck * PC[b]); HL = bk * PH[b]
+                    GR = GT - GL; DL = HL + lam; DR = HT - HL + lam
+                    # GL^2/DL + GR^2/DR with a single division
+                    kk = ((GL * GL * DR + GR * GR * DL) / (DL * DR) - parent) * scale
+                    KEY[j] = kk if kk < np.inf else -np.inf
+            for j in range(nrep):
+                key = KEY[j]
+                if key > half_t:     # rho > 0 needs key > tau ln r
+                    x = log_r - key / tau
+                    if full_diag:
+                        q = np.exp(min(x, 50.0))
+                        if q < 1.0:
+                            rho = (1.0 - q) ** 2
+                            for _ in range(REP[j + 1] - REP[j]):     # one per candidate
+                                buf[nacc] = rho
+                                nacc += 1
+                                rsum += rho
+                            if rho > rmax:
+                                rmax = rho
+                    # rho > 0 <=> exp(x) < 1; exp is only needed near x = 0
+                    elif x < -1e-6 or (x <= 0.0 and np.exp(x) < 1.0):
+                        nacc += REP[j + 1] - REP[j]
+                        if key > kmax:
+                            kmax = key
                 if key > best_key:
                     best_key = key
+                    b = REP[j]
+                    dd = 1 if (miss and DD[j] > 0.5) else 0
                     bf = f; bb = b; bdd = dd
-                    bnl = CL + (Cm if dd == 0 else 0.0)
-                    brho = rho
+                    bnl = PC[b] + (Cm if dd == 0 else 0.0)
+                    brho = 0.0
+                    if key > half_t:
+                        q = np.exp(min(log_r - key / tau, 50.0))
+                        if q < 1.0:
+                            brho = (1.0 - q) ** 2
         out[0, k] = max(bf, 0); out[1, k] = max(bb, 0)
         out[2, k] = max(best_key, 0.0) if bf >= 0 else 0.0
         out[3, k] = bdd; out[4, k] = bnl
         out[5, k] = 1.0 if brho > 0.0 else 0.0
         out[6, k] = brho
+        if not full_diag and nacc > 0:   # rho is monotone in the gain
+            q = np.exp(min(log_r - kmax / tau, 50.0))
+            rmax = (1.0 - q) ** 2
         out[7, k] = nacc
         out[8, k] = rmax
-        out[9, k] = rsum / nacc if nacc > 0 else np.nan
-        out[10, k] = np.median(buf[:nacc]) if nacc > 0 else np.nan
+        out[9, k] = rsum / nacc if (nacc > 0 and full_diag) else np.nan
+        out[10, k] = np.median(buf[:nacc]) if (nacc > 0 and full_diag) else np.nan
 
     @njit
     def evaluate_nodes(rG, rH, rC, nk, Gk, Hk, a, c, bsc, lam, tau, log_r,
-                       chi2, msl, any_missing):
+                       chi2, msl, any_missing, full_diag):
         """Best screened split of each node from raw histograms [K, F, B].
 
         Per node k the gradients are normalised affinely (g' = a (g - c),
@@ -142,9 +199,16 @@ if AVAILABLE:
         K, F, B = rG.shape
         out = np.zeros((11, K))
         buf = np.empty(F * B)
+        work = np.empty((6, B))
+        iwork = np.empty(B + 1, np.int64)
+        Hs = np.empty((F, B, 3))
         for k in range(K):
-            _eval_one(rG[k], rH[k], rC[k], nk[k], Gk[k], Hk[k], a[k], c[k], bsc[k],
-                      lam, tau, log_r, chi2, msl, any_missing, buf, out, k)
+            for f in range(F):
+                for b in range(B):
+                    Hs[f, b, 0] = rG[k, f, b]; Hs[f, b, 1] = rH[k, f, b]; Hs[f, b, 2] = rC[k, f, b]
+            _eval_one(Hs, nk[k], Gk[k], Hk[k], a[k], c[k], bsc[k],
+                      lam, tau, log_r, chi2, msl, any_missing, buf, out, k, work, iwork,
+                      full_diag)
         return out
 
     @njit
@@ -167,8 +231,7 @@ if AVAILABLE:
 
     @njit
     def _hist_seg(X, g, h, idx, st, en, dst):
-        """dst[3, F, B] <- raw histograms of rows idx[st:en] (float32-rounded,
-        as hist_rows)."""
+        """dst[F, B, 3] <- raw (G, H, count) histograms of rows idx[st:en]."""
         F = X.shape[1]
         dst[:] = 0.0
         for i in range(st, en):
@@ -177,17 +240,24 @@ if AVAILABLE:
             for f in range(F):
                 b = X[r, f]
                 if b >= 0:
-                    dst[0, f, b] += gi
-                    dst[1, f, b] += hi
-                    dst[2, f, b] += 1.0
-        for t in range(3):
-            for f in range(F):
-                for b in range(dst.shape[2]):
-                    dst[t, f, b] = np.float64(np.float32(dst[t, f, b]))
+                    dst[f, b, 0] += gi
+                    dst[f, b, 1] += hi
+                    dst[f, b, 2] += 1.0
+
+    @njit
+    def _subtract_hist(P, S):
+        """P <- P - S on [F * B, 3] (G, H, count); bins left empty are set to
+        exactly 0 (no float residue). Branch-free so it vectorises."""
+        for i in range(P.shape[0]):
+            c = P[i, 2] - S[i, 2]
+            keep = 1.0 if c >= 0.5 else 0.0
+            P[i, 0] = (P[i, 0] - S[i, 0]) * keep
+            P[i, 1] = (P[i, 1] - S[i, 1]) * keep
+            P[i, 2] = c * keep
 
     @njit
     def grow_leafwise(X, g, h, max_leaves, max_depth, msl, lam, tau, log_r,
-                      chi2, any_missing, mode, y_offset, pool):
+                      chi2, any_missing, mode, y_offset, pool, full_diag):
         """Best-first growth of one tree, entirely compiled.
 
         Same algorithm and arithmetic as ScreeningTree._grow(growth="leafwise")
@@ -195,7 +265,7 @@ if AVAILABLE:
         sums, float32-rounded histograms, smaller-child histogram +
         subtraction), so the result is bit-identical to that path.
 
-        pool: float64 [max_leaves + 1, 3, F, B] scratch for histograms.
+        pool: float64 [max_leaves + 1, F, B, 3] scratch for histograms.
 
         Returns (ni [M, 9] int64: depth, n, feat, bin, dd, left, right, parent,
         is_leaf; nf [M, 2]: leaf_value, gain; M; leaf_of [N];
@@ -203,7 +273,7 @@ if AVAILABLE:
         evaluated; D).
         """
         N, F = X.shape
-        B = pool.shape[3]
+        B = pool.shape[2]
         maxM = 2 * max_leaves + 1
         ni = np.zeros((maxM, 9), np.int64)
         nf = np.zeros((maxM, 2))
@@ -224,6 +294,8 @@ if AVAILABLE:
         D = 0
         out = np.zeros((11, 2))
         buf = np.empty(F * B)
+        work = np.empty((6, B))
+        iwork = np.empty(B + 1, np.int64)
         idx = np.arange(N)
         tmp = np.empty(N, np.int64)
 
@@ -268,9 +340,8 @@ if AVAILABLE:
                 nd = cidx[j]
                 n, G, H, Q, GG = sums[nd, 0], sums[nd, 1], sums[nd, 2], sums[nd, 3], sums[nd, 4]
                 a, c, b = _norm(mode, n, G, H, Q, GG)
-                P = pool[slot[nd]]
-                _eval_one(P[0], P[1], P[2], n, G, H, a, c, b, lam, tau, log_r,
-                          chi2, msl, any_missing, buf, out, j)
+                _eval_one(pool[slot[nd]], n, G, H, a, c, b, lam, tau, log_r,
+                          chi2, msl, any_missing, buf, out, j, work, iwork, full_diag)
                 acc = out[5, j] > 0.0
                 diag[D, 0] = nd; diag[D, 1] = out[7, j]; diag[D, 2] = out[8, j]
                 diag[D, 3] = out[9, j]; diag[D, 4] = out[10, j]
@@ -338,14 +409,7 @@ if AVAILABLE:
                     sm = R; lg = L
                 nfree -= 1; ss = free[nfree]
                 _hist_seg(X, g, h, idx, seg[sm, 0], seg[sm, 1], pool[ss])
-                PP = pool[ps]; SS = pool[ss]
-                for f2 in range(F):
-                    for b2 in range(B):
-                        PP[0, f2, b2] -= SS[0, f2, b2]
-                        PP[1, f2, b2] -= SS[1, f2, b2]
-                        PP[2, f2, b2] -= SS[2, f2, b2]
-                        if PP[2, f2, b2] < 0.5:
-                            PP[0, f2, b2] = 0.0; PP[1, f2, b2] = 0.0; PP[2, f2, b2] = 0.0
+                _subtract_hist(pool[ps].reshape(F * B, 3), pool[ss].reshape(F * B, 3))
                 slot[sm] = ss; slot[lg] = ps
             else:
                 free[nfree] = ps; nfree += 1
@@ -384,4 +448,16 @@ if AVAILABLE:
         predict_binned."""
         out = np.empty(X.shape[0], np.float32)
         _traverse(X, binned, feat, thr, sbin, lch, rch, ddir, leaf, val, out)
+        return out
+
+    @njit
+    def shrink_values(parent, gain, raw, k):
+        """James-Stein shrinkage top-down: child = parent' + w (child - parent),
+        w = max(0, 1 - k / x_parent). Ids are ordered parents-first."""
+        out = raw.copy()
+        for i in range(1, raw.shape[0]):
+            p = parent[i]
+            x = gain[p]
+            w = max(0.0, 1.0 - k / x) if x > 0 else 0.0
+            out[i] = out[p] + w * (raw[i] - raw[p])
         return out

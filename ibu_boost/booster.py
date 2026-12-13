@@ -368,7 +368,10 @@ class ScreeningBooster:
         """Per-tree row / column subsets (sorted index arrays, or None)."""
         rows = cols = None
         if self.subsample < 1.0:
-            rows = np.sort(rng.choice(n, max(1, int(round(self.subsample * n))), replace=False))
+            pick = rng.choice(n, max(1, int(round(self.subsample * n))), replace=False)
+            mask = np.zeros(n, bool)
+            mask[pick] = True
+            rows = np.flatnonzero(mask)         # == np.sort(pick), without the sort
         if self.colsample_bytree < 1.0:
             cols = np.sort(rng.choice(f, max(1, int(round(self.colsample_bytree * f))), replace=False))
         return rows, cols
