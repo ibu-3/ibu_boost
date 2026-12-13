@@ -5,14 +5,15 @@
 An experimental port of the *screening* mechanism from
 ["Screening Is Enough"](https://arxiv.org/abs/2604.01178) (Nakanishi 2026) —
 originally a Transformer attention primitive — into GBDT split selection.
-NumPy reference implementation plus Triton GPU kernels, with end-to-end
-numerical consistency tests.
+Compiled (numba) CPU kernels with a NumPy reference fallback, plus Triton
+GPU kernels, with end-to-end numerical consistency tests.
 
 **This is a research prototype.** Its selling point is being strong
 *without tuning*: with no arguments (v0.7.0), on 17 held-out tabular
 datasets it out-ranks the CatBoost, LightGBM and XGBoost defaults and is
-statistically indistinguishable from a 20-config tuned LightGBM — at ~6×
-CatBoost's and ~200× LightGBM's training time. What it offers is a different way of asking the split-selection
+statistically indistinguishable from a 20-config tuned LightGBM. Median
+fit time is 3.8 s — below CatBoost's defaults (6.5 s), far above
+LightGBM's (0.2 s) (v0.8.0). What it offers is a different way of asking the split-selection
 question: instead of picking the relatively best candidate, each candidate
 is scored by an absolute relevance value, and a node where all candidates
 fall below threshold becomes a leaf — no `min_gain_to_split` heuristic.
@@ -54,7 +55,7 @@ below.
 ## Install
 
 ```bash
-pip install ibu-boost            # NumPy reference only
+pip install ibu-boost            # CPU (numba kernels)
 pip install "ibu-boost[triton]"  # + GPU Triton kernels (CUDA)
 ```
 
@@ -263,8 +264,9 @@ The default configuration was chosen on the other 18 datasets only; these
 | LightGBM tuned (20 configs, +5k validation rows) | 7 / 10 | −0.0047 | 0.21 |
 
 Mean rank among defaults: **SBT 1.41**, CatBoost 2.06, LightGBM 2.76,
-XGBoost 3.76. Not a significant win over CatBoost. Median fit time: SBT
-43 s, CatBoost 7 s, LightGBM 0.2 s.
+XGBoost 3.76. Not a significant win over CatBoost. Median fit time (v0.8.0,
+same conditions): SBT 3.8 s, CatBoost 6.5 s, LightGBM 0.2 s (SBT was 43 s
+in v0.7.0).
 
 ### 35 tabular datasets, tuned vs tuned (Grinsztajn et al. 2022, v0.6.0)
 
@@ -307,6 +309,9 @@ Details: [`REPORT_tabular.md`](benchmarks/REPORT_tabular.md) (Japanese).
 - **ScreeningParamSearch**: K-fold grid search over `(s_w, s_r)`.
   Because these parameters enter only post-histogram, tuning them
   requires no kernel changes.
+- **numba CPU kernels**: histogram build, split search, the whole
+  leaf-wise tree growth and prediction are compiled
+  (`IBU_BOOST_NO_NUMBA=1` falls back to the NumPy reference).
 - **Triton GPU kernels**: fused histogram scatter + screening
   transform; batched multi-node dispatch; full GPU pipeline with
   `X`, `g`, `h` pre-loaded and on-device gradient normalisation.
@@ -386,6 +391,8 @@ Contributions, criticism, and counter-experiments are all welcome.
 | v0.2.2: Large-scale benchmark (Higgs, covertype, 2M rows) | ✅ |
 | v0.3.0: Learned threshold (`params="auto"`, prune-based) | ✅ |
 | v0.3.1: Hessian-consistent gradient normalisation (split ranking = XGBoost gain) | ✅ |
+| v0.7.0: Tuning-free defaults, chosen on DEV, validated on 17 held-out datasets | ✅ |
+| v0.8.0: numba CPU kernels — default fit 43 s → 3.8 s median, accuracy unchanged | ✅ |
 
 ## License
 

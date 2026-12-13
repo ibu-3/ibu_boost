@@ -24,3 +24,7 @@ jobs:
       # CPU-only runners: Triton/GPU tests skip themselves when torch/CUDA is absent.
       - name: Test
         run: python -m pytest -q
+      - name: Test (NumPy path, numba disabled)
+        env:
+          IBU_BOOST_NO_NUMBA: "1"
+        run: python -m pytest -q

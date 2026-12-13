@@ -25,9 +25,19 @@ from .binning import Binner
 from .diagnostics import NodeDiagnostics, ScreeningDiagnostics
 from .screening_split import (
     ScreeningParams,
+    best_split_numpy,
     build_all_histograms_numpy,
-    screening_split_numpy,
 )
+
+from . import _numba_kernels as _nb
+
+#: Use the compiled (numba) CPU kernels when numba is installed. The NumPy
+#: path stays available (set False, or IBU_BOOST_NO_NUMBA=1) as the reference.
+USE_NUMBA: bool = True
+#: growth="leafwise" with numba: grow each tree in one compiled call (False:
+#: the Python loop with the numba kernels; same result, kept as reference).
+USE_COMPILED_GROWER: bool = True
+_POOL = None    # histogram scratch reused across trees by the compiled grower
 
 _TRITON_AVAILABLE: bool | None = None   # cached after first check
 
@@ -41,6 +51,16 @@ def _triton_available() -> bool:
         except ImportError:
             _TRITON_AVAILABLE = False
     return _TRITON_AVAILABLE
+
+
+def _median(v: np.ndarray) -> float:
+    """np.median of a non-empty 1-D array, without its per-call overhead."""
+    n = len(v)
+    if n == 1:
+        return float(v[0])
+    k = n // 2
+    p = np.partition(v, [k - 1, k] if n % 2 == 0 else k)
+    return float(p[k]) if n % 2 else float(np.mean(p[k - 1:k + 1]))
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +285,7 @@ class ScreeningTree:
         B = self._binner.max_bins()
         N, F = X_binned.shape
 
+        use_nb = False
         if cuda:
             import torch
             from .kernels.screening_split_triton import (
@@ -295,19 +316,37 @@ class ScreeningTree:
             g = np.asarray(g, np.float32); h = np.asarray(h, np.float32)
             g64, h64 = g.astype(np.float64), h.astype(np.float64)
             weights = (g64, h64, g64 * g64 / np.maximum(h64, 1e-12), g64 * g64)
+            use_nb = _nb.AVAILABLE and USE_NUMBA
+            if use_nb:
+                X = np.ascontiguousarray(X, dtype=np.int32)
+                if self.growth == "leafwise" and USE_COMPILED_GROWER:
+                    return self._grow_leafwise_compiled(X, g, h, boosting, weighted, B)
             leaf_of = np.zeros(N, dtype=np.int64)
+            # Row partition: the (sorted) training rows of every unsplit node.
+            # Per-node work then touches only that node's rows. Sums are
+            # sequential bincounts in row order, as a global bincount would
+            # do, so the numbers are bit-identical to the unpartitioned path.
+            rows_of = {0: np.arange(N)}
+
+            def gather(ids):
+                parts = [rows_of[i] for i in ids]
+                lab = np.repeat(np.arange(len(ids)), [len(r) for r in parts])
+                return (parts[0] if len(parts) == 1 else np.concatenate(parts)), lab
 
             def node_sums(lo, K):
-                M = lo + K
-                cols = [np.bincount(leaf_of, minlength=M).astype(np.float64)]
-                cols += [np.bincount(leaf_of, weights=w, minlength=M) for w in weights]
-                return np.stack(cols)[:, lo:]
+                sel, lab = gather(range(lo, lo + K))
+                cols = [np.bincount(lab, minlength=K).astype(np.float64)]
+                cols += [np.bincount(lab, weights=w[sel], minlength=K) for w in weights]
+                return np.stack(cols)
 
             def build_hist(slot_of_node, K):
-                slot = slot_of_node[leaf_of]
-                sel = np.flatnonzero(slot >= 0)
+                ids = np.flatnonzero(slot_of_node >= 0)
+                ids = ids[np.argsort(slot_of_node[ids], kind="stable")]
+                sel, lab = gather(ids)
+                if use_nb:
+                    return _nb.hist_rows(X, g, h, sel, lab, K, B)
                 hG, hH, hC, *_ = build_all_histograms_numpy(
-                    X[sel], g[sel], h[sel], slot[sel], K, B)
+                    X[sel], g[sel], h[sel], lab, K, B)
                 return np.stack([hG, hH, hC]).astype(np.float64)
 
             def to_dev(*arrays):
@@ -319,6 +358,7 @@ class ScreeningTree:
         self._arrays = None
         self._diagnostics = ScreeningDiagnostics()
         n_cand = int((B - 1) * F)
+        any_missing = bool((X < 0).any())    # MISSING_BIN = -1
 
         def leaf_diag(nd):
             self._diagnostics.nodes.append(NodeDiagnostics(
@@ -365,14 +405,33 @@ class ScreeningTree:
             else:
                 a, c, b = np.ones(K), Gk / nk, np.ones(K)
 
+            if use_nb:
+                P = self.params
+                o = _nb.evaluate_nodes(
+                    raw[0], raw[1], raw[2], np.ascontiguousarray(nk), np.ascontiguousarray(Gk),
+                    np.ascontiguousarray(Hk), np.asarray(a, np.float64), np.asarray(c, np.float64),
+                    np.asarray(b, np.float64), float(P.lam), P.tau(), P.log_r(),
+                    P.gain_mode == "chi2", float(msl), any_missing)
+                feat_h, bin_h, gain_h, dd_h, nl_h, acc_h = o[0], o[1], o[2], o[3], o[4], o[5] > 0
+                diag = [(int(o[7, i]), float(o[8, i]), float(o[9, i]), float(o[10, i]))
+                        for i in range(K)]
+                return finish(cand, feat_h, bin_h, gain_h, dd_h, nl_h, acc_h, diag, a, b)
+
             rG, rH, rC = raw[0], raw[1], raw[2]
             nk_, Gk_, Hk_, a_, c_, b_ = to_dev(nk, Gk, Hk, a, c, b)
-            Cm = nk_[:, None] - rC.sum(-1)
-            no_miss = Cm < 0.5
-            Gm = Gk_[:, None] - rG.sum(-1)
-            Hm = Hk_[:, None] - rH.sum(-1)
-            Gm[no_miss] = 0.0; Hm[no_miss] = 0.0; Cm[no_miss] = 0.0
-            hG = a_[:, None, None] * (rG - c_[:, None, None] * rC)
+            if any_missing:
+                Cm = nk_[:, None] - rC.sum(-1)
+                no_miss = Cm < 0.5
+                Gm = Gk_[:, None] - rG.sum(-1)
+                Hm = Hk_[:, None] - rH.sum(-1)
+                Gm[no_miss] = 0.0; Hm[no_miss] = 0.0; Cm[no_miss] = 0.0
+            else:   # what the masking above yields when no row is missing
+                Cm = Gm = Hm = (torch.zeros((K, F), dtype=rG.dtype, device=dev) if cuda
+                                else np.zeros((K, F)))
+            if not cuda and not c.any():   # rG - 0 * rC == rG exactly
+                hG = a_[:, None, None] * rG
+            else:
+                hG = a_[:, None, None] * (rG - c_[:, None, None] * rC)
             hH = b_[:, None, None] * rH
             Gm = a_[:, None] * (Gm - c_[:, None] * Cm)
             Hm = b_[:, None] * Hm
@@ -393,34 +452,43 @@ class ScreeningTree:
                                     dd.double(), n_left.double(),
                                     out["best_rho"].double()]).cpu().numpy()
                 feat_h, bin_h, gain_h, acc_h, dd_h, nl_h, rho_h = host
-                rho_full = None
+                rho_pos = None
             else:
-                out = screening_split_numpy(
+                out = best_split_numpy(
                     hG.astype(np.float32), hH.astype(np.float32), self.params,
                     Gm.astype(np.float32), Hm.astype(np.float32),
-                    hist_C=rC.astype(np.float32), C_miss=Cm.astype(np.float32),
-                    min_child=msl)
+                    rC.astype(np.float32), Cm.astype(np.float32), msl)
                 feat_h = out["best_feat"]; bin_h = out["best_bin"]; gain_h = out["best_gain"]
                 acc_h = out["accepted_mask"]; dd_h = out["best_default_dir"]
-                rho_h = out["best_rho"]; rho_full = out.get("rho")
+                rho_h = out["best_rho"]; rho_pos = out["rho_pos"]
                 ar = np.arange(K)
                 bf = np.maximum(feat_h, 0).astype(np.int64); bb = np.maximum(bin_h, 0).astype(np.int64)
                 nl_h = (np.cumsum(rC[ar, bf], axis=1)[ar, bb]
                         + Cm[ar, bf] * (dd_h == 0))
 
+            diag = []
+            for i in range(K):
+                if rho_pos is not None:
+                    accepted_vals = rho_pos[i]
+                    rho_max = float(accepted_vals.max()) if len(accepted_vals) else 0.0
+                else:
+                    rho_max = float(rho_h[i])
+                    accepted_vals = np.array([rho_max])[:int(rho_max > 0.0)]
+                n_acc = len(accepted_vals)
+                diag.append((n_acc, rho_max,
+                             float(accepted_vals.mean()) if n_acc > 0 else float("nan"),
+                             _median(accepted_vals) if n_acc > 0 else float("nan")))
+            return finish(cand, feat_h, bin_h, gain_h, dd_h, nl_h, acc_h, diag, a, b)
+
+        def finish(cand, feat_h, bin_h, gain_h, dd_h, nl_h, acc_h, diag, a, b):
             results = []
             for i, nd in enumerate(cand):
-                rho_flat = (np.asarray(rho_full[i]).ravel() if rho_full is not None
-                            else np.array([float(rho_h[i])]))
-                accepted_vals = rho_flat[rho_flat > 0.0]
-                n_acc = len(accepted_vals)
+                n_acc, rho_max, rho_mean, rho_median = diag[i]
                 self._diagnostics.nodes.append(NodeDiagnostics(
                     node_id=nd.node_id, depth=nd.depth, n_samples=nd.n_samples,
                     n_candidates=n_cand, n_accepted=n_acc,
                     accept_rate=n_acc / n_cand if n_cand > 0 else 0.0,
-                    rho_max=float(rho_flat.max()),
-                    rho_mean=float(accepted_vals.mean()) if n_acc > 0 else float("nan"),
-                    rho_median=float(np.median(accepted_vals)) if n_acc > 0 else float("nan"),
+                    rho_max=rho_max, rho_mean=rho_mean, rho_median=rho_median,
                     split_found=bool(acc_h[i]),
                 ))
                 n_l = int(round(float(nl_h[i]))); n_r = nd.n_samples - n_l
@@ -466,11 +534,13 @@ class ScreeningTree:
                 right = (x > bt) | ((x < 0) & (dt > 0))
                 leaf_of = torch.where(lt >= 0, lt + right.long(), leaf_of)
             else:
-                rows = np.flatnonzero(left_of[leaf_of] >= 0)
-                lo_ = leaf_of[rows]
-                x = X[rows, feat_of[lo_]]
-                right = (x > bin_of[lo_]) | ((x < 0) & (dd_of[lo_] > 0))
-                leaf_of[rows] = left_of[lo_] + right
+                for p in split_nodes:
+                    rows = rows_of.pop(p.node_id)
+                    x = X[rows, local_feat[p.node_id]]
+                    right = (x > p.split_bin) | ((x < 0) & (p.default_dir == 1))
+                    leaf_of[rows] = p.left_child + right
+                    rows_of[p.left_child] = rows[~right]
+                    rows_of[p.right_child] = rows[right]
 
         def child_hists(jobs):
             """jobs: (parent raw [3, F, B], smaller child, larger child) ->
@@ -565,6 +635,53 @@ class ScreeningTree:
         if self.shrinkage > 0:
             self._apply_shrinkage(self.shrinkage)
 
+    def _grow_leafwise_compiled(self, X, g, h, boosting, weighted, B) -> None:
+        """growth="leafwise" on CPU, the whole tree in one numba call
+        (bit-identical to the Python loop with the numba kernels)."""
+        global _POOL
+        N, F = X.shape
+        shape = (self.max_leaves + 1, 3, F, B)
+        if _POOL is None or _POOL.shape != shape:
+            _POOL = np.empty(shape)
+        P = self.params
+        mode = (0 if weighted else 1) if boosting else 2
+        ni, nfl, leaf_of, diag = _nb.grow_leafwise(
+            X, g, h, int(self.max_leaves), int(min(self.max_depth, 1 << 30)),
+            float(self.min_samples_leaf), float(P.lam), P.tau(), P.log_r(),
+            P.gain_mode == "chi2", bool((X < 0).any()), mode,
+            float(getattr(self, "_y_offset", 0.0)), _POOL)
+        fmap = getattr(self, "_feature_map", None)
+        nodes = []
+        for i in range(len(ni)):
+            depth, n, feat, sbin, dd, left, right, _par, is_leaf = (int(v) for v in ni[i])
+            nd = _Node(node_id=i, depth=depth, n_samples=n,
+                       is_leaf=bool(is_leaf), leaf_value=float(nfl[i, 0]))
+            if not is_leaf:
+                nd.split_feature = feat if fmap is None else int(fmap[feat])
+                nd.split_bin = sbin
+                nd.split_threshold = self._binner.threshold(nd.split_feature, sbin)
+                nd.default_dir = dd
+                nd.split_gain = float(nfl[i, 1])
+                nd.left_child, nd.right_child = left, right
+            nodes.append(nd)
+        self._nodes = nodes
+        self._arrays = None
+        n_cand = int((B - 1) * F)
+        self._diagnostics = ScreeningDiagnostics()
+        for node, n_acc, rmax, rmean, rmed, found, evaluated in diag:
+            nd = nodes[int(node)]
+            ev = evaluated > 0
+            self._diagnostics.nodes.append(NodeDiagnostics(
+                node_id=nd.node_id, depth=nd.depth, n_samples=nd.n_samples,
+                n_candidates=n_cand if ev else 0, n_accepted=int(n_acc),
+                accept_rate=(int(n_acc) / n_cand if n_cand > 0 else 0.0) if ev else 0.0,
+                rho_max=float(rmax), rho_mean=float(rmean), rho_median=float(rmed),
+                split_found=bool(found)))
+        self._parent = ni[:, 7].copy()
+        self._train_leaf_of = leaf_of
+        if self.shrinkage > 0:
+            self._apply_shrinkage(self.shrinkage)
+
     def _apply_shrinkage(self, k: float) -> None:
         """Shrink each split's effect by max(0, 1 − k/x), top-down."""
         raw = [nd.leaf_value for nd in self._nodes]      # ids == list positions here
@@ -609,6 +726,9 @@ class ScreeningTree:
         feat, thr, left, right, ddir, leaf, val = self._node_arrays()
         if prune_below is not None:
             leaf = leaf | (self._gain_array() < prune_below)
+        if _nb.AVAILABLE and USE_NUMBA:
+            return _nb.predict_tree(np.ascontiguousarray(X), False, feat, thr, feat,
+                                    left, right, ddir, leaf, val)
         node = np.zeros(len(X), dtype=np.int64)
         rows = np.arange(len(X))
         active = ~leaf[node]
@@ -632,6 +752,9 @@ class ScreeningTree:
         for nd in self._nodes:
             if not nd.is_leaf:
                 sbin[nd.node_id] = nd.split_bin
+        if _nb.AVAILABLE and USE_NUMBA:
+            return _nb.predict_tree(np.ascontiguousarray(X_binned), True, feat, _thr, sbin,
+                                    left, right, ddir, leaf, val)
         node = np.zeros(len(X_binned), dtype=np.int64)
         rows = np.arange(len(X_binned))
         active = ~leaf[node]
