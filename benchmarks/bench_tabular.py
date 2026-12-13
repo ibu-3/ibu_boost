@@ -39,8 +39,9 @@ CLF = [44089, 44120, 44121, 44122, 44123, 44125, 44126, 44128, 44129, 44130,
        45022, 45021, 45020, 45019, 45028, 45026]
 REG = [44132, 44133, 44134, 44136, 44137, 44138, 44139, 44140, 44141, 44142,
        44143, 44144, 44145, 44146, 44147, 44148, 45032, 45033, 45034]
-MODELS = ("sbt", "lgbm", "xgb", "sbt_lw", "sbt_ss")
+MODELS = ("sbt", "lgbm", "xgb", "sbt_lw", "sbt_ss", "sbt_ssb", "lgbm_b", "xgb_b")
 # sbt_lw: growth="leafwise" (+ shrinkage in the search); sbt_ss: sbt_lw + row/column subsampling
+# *_b: the same search plus the number of bins (num_bins / max_bin in {255, 1023})
 MAX_ROUNDS, PATIENCE = 1000, 50
 
 
@@ -98,6 +99,11 @@ def sample_config(model: str, rng: np.random.Generator, first: bool) -> dict:
                 "min_samples_leaf": int(rng.choice([1, 2, 5, 10, 20, 50, 100])),
                 "c": float(rng.choice([0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])),
                 "lam": lu(1e-2, 10.0)}
+    if model in ("sbt_ssb", "lgbm_b", "xgb_b"):
+        cfg = sample_config(model[:-1] if model == "sbt_ssb" else model[:-2], rng, first)
+        if not first:
+            cfg["num_bins" if model == "sbt_ssb" else "max_bin"] = int(rng.choice([255, 1023]))
+        return cfg
     if model == "sbt_ss":
         cfg = sample_config("sbt_lw", rng, first)
         if not first:
@@ -135,6 +141,7 @@ def sample_config(model: str, rng: np.random.Generator, first: bool) -> dict:
 def fit_predict(model, task, cfg, Xtr, ytr, Xva=None, yva=None, Xte=None, tuned=False):
     """Fit; return (val_loss or nan, test predictions [prob for clf])."""
     clf = task == "clf"
+    model = {"sbt_ssb": "sbt_ss", "lgbm_b": "lgbm", "xgb_b": "xgb"}.get(model, model)
     if model in ("sbt", "sbt_lw", "sbt_ss"):
         from ibu_boost import ScreeningBooster
         from ibu_boost.screening_split import ScreeningParams
@@ -207,13 +214,15 @@ def run_one(did, seed, model, mode, n_iter):
 
 
 LABELS = {"sbt": "SBT", "lgbm": "LightGBM", "xgb": "XGBoost", "sbt_lw": "SBT leaf-wise",
-          "sbt_ss": "SBT leaf-wise + subsampling"}
+          "sbt_ss": "SBT leaf-wise + subsampling", "sbt_ssb": "SBT ss + bins",
+          "lgbm_b": "LightGBM + bins", "xgb_b": "XGBoost + bins"}
 
 
 def summarize(rows, mode):
     import collections
     # with library defaults sbt_ss is the same model as sbt_lw (no subsampling), so drop it
-    models = [m for m in MODELS if not (mode == "default" and m == "sbt_ss")]
+    present = {r["model"] for r in rows}
+    models = [m for m in MODELS if m in present and not (mode == "default" and m == "sbt_ss")]
     by = collections.defaultdict(lambda: collections.defaultdict(list))
     meta = {}
     for r in rows:
@@ -245,14 +254,14 @@ def summarize(rows, mode):
     for m in models:
         if ranks[m]:
             lines.append(f"- {m}: mean rank {np.mean(ranks[m]):.2f}, wins {wins[m]} / {len(ranks[m])}")
-    ref = "lgbm"
-    lines += ["", f"Head-to-head vs {ref} (win / loss / tie within 1e-4, median difference)", ""]
-    for m in models:
-        if m == ref:
-            continue
-        d = np.array([v[m] - v[ref] for v in prim])
-        lines.append(f"- {m}: {int((d > 1e-4).sum())} / {int((d < -1e-4).sum())} / "
-                     f"{int((abs(d) <= 1e-4).sum())}, median {np.median(d):+.4f}")
+    for ref in [m for m in ("lgbm", "lgbm_b") if m in models]:
+        lines += ["", f"Head-to-head vs {ref} (win / loss / tie within 1e-4, median difference)", ""]
+        for m in models:
+            if m == ref:
+                continue
+            d = np.array([v[m] - v[ref] for v in prim])
+            lines.append(f"- {m}: {int((d > 1e-4).sum())} / {int((d < -1e-4).sum())} / "
+                         f"{int((abs(d) <= 1e-4).sum())}, median {np.median(d):+.4f}")
     return "\n".join(lines)
 
 
